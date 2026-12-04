@@ -2,15 +2,15 @@
 id: ADR-1cb48609
 title: Clusterer biases toward attaching articles to existing threads; important threshold
   is 66 under gpt-6-luna
-status: approved
+status: superseded
 created_at: '2026-11-08T21:40:19.062078+00:00'
 authors:
 - Renalias, Oscar
 description: Classify v3 attach-by-default rule and recalibrated WEB_IMPORTANT_THRESHOLD
   for the Luna cutover
 accepted_at: '2026-11-27T17:49:47.379212+00:00'
-superseded_at: null
-superseded_by: null
+superseded_at: '2026-12-04T22:00:23.586392+00:00'
+superseded_by: ADR-59c43247
 supersedes: []
 tags:
 - llm
