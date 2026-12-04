@@ -5,7 +5,7 @@ description: "Make Threads and Today (brief) views visually richer by surfacing 
 dependencies: null
 priority: medium
 complexity: null
-status: planned
+status: done
 tags:
 - web
 - threads

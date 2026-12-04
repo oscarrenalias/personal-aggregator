@@ -5,7 +5,7 @@ description: "Expose the story-thread (clustering) surface over the aggregator-m
 dependencies: null
 priority: medium
 complexity: null
-status: planned
+status: done
 tags:
 - mcp
 - clustering

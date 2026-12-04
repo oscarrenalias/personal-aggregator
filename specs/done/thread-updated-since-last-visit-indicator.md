@@ -5,7 +5,7 @@ description: "Thread-list dot indicating a thread has new content since the user
 dependencies: null
 priority: medium
 complexity: null
-status: planned
+status: done
 tags:
 - web
 - threads

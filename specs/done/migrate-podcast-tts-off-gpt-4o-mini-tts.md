@@ -5,7 +5,7 @@ description: Migrate podcast TTS to Google gemini-3.8-flash-lite-tts with the Ko
 dependencies: null
 priority: high
 complexity: null
-status: planned
+status: done
 tags:
 - podcast
 - tts

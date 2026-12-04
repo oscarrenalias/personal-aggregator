@@ -5,7 +5,7 @@ description: "Raise thread-clustering recall so same-story articles stop fragmen
 dependencies: null
 priority: medium
 complexity: null
-status: planned
+status: done
 tags:
 - clusterer
 - clustering

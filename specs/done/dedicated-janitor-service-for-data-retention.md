@@ -5,7 +5,7 @@ description: "New aggregator-janitor service: a daily, advisory-lock-guarded dae
 dependencies: null
 priority: medium
 complexity: null
-status: planned
+status: done
 tags:
 - janitor
 - retention

@@ -5,7 +5,7 @@ description: "Graduates the podcast generation prototype into a first-class aggr
 dependencies: null
 priority: high
 complexity: large
-status: planned
+status: done
 tags:
 - podcast
 - new-service

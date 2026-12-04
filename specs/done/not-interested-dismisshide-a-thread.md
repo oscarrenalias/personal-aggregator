@@ -5,7 +5,7 @@ description: "Add a 'Not interested' control that hides a thread from the Thread
 dependencies: null
 priority: medium
 complexity: null
-status: planned
+status: done
 tags:
 - threads
 - clustering
