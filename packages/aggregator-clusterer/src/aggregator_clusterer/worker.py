@@ -15,12 +15,12 @@ from aggregator_common import experiment
 from aggregator_common.db import SessionFactory as _DefaultSessionFactory
 from aggregator_common.experiment import CallOutcome
 from aggregator_common.llm_params import apply_reasoning_params
-from aggregator_common.models import Article, Thread, ThreadMembership
+from aggregator_common.models import Article, ClustererObservationCoverage, Thread, ThreadMembership
 from aggregator_common.queries import list_unassigned_ready_articles
 from aggregator_clusterer.candidates import get_candidates
 from aggregator_clusterer.classification import classify_article, is_section_title_blocked
 from aggregator_clusterer.config import ClustererSettings
-from aggregator_clusterer.consolidate import run_aging_pass, run_consolidation_pass
+from aggregator_clusterer.consolidate import MergeCheckResult, run_aging_pass, run_consolidation_pass
 from aggregator_clusterer.dedup import check_duplicate
 from aggregator_clusterer.scoring import compute_surfaced
 from aggregator_clusterer.upsert import process_classification
@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 # Stable advisory lock key for the clusterer daemon ('CRLS' hex → 1129855059)
 _ADVISORY_LOCK_KEY = 1129855059
+_COVERAGE_GAP_POLL_INTERVALS = 3
 
 # Merge system prompt: shared prefix + per-variant suffix
 _MERGE_SYSTEM_PROMPT_V1 = (
@@ -188,15 +189,15 @@ def _make_llm_facts_fn(settings: ClustererSettings) -> Callable[[int, list[str]]
     return llm_facts_fn
 
 
-def _make_llm_merge_fn(settings: ClustererSettings) -> Callable[[Thread, Thread], bool]:
-    """Return a litellm-backed same-story decider.
+class _MalformedMergeResponse(ValueError):
+    """A provider response did not contain a valid same-story verdict."""
 
-    Fail-open: returns False (don't merge) on any LLM or parse error so a bad
-    response never crashes the consolidation pass.
-    """
+
+def _make_llm_merge_fn(settings: ClustererSettings) -> Callable[[Thread, Thread], MergeCheckResult]:
+    """Return a LiteLLM-backed decider with explicit fail-open outcomes."""
     control_variant = settings.clusterer_merge_prompt_variant
 
-    def llm_merge_fn(keep: Thread, absorb: Thread) -> bool:
+    def llm_merge_fn(keep: Thread, absorb: Thread) -> MergeCheckResult:
         ref_id = f"{min(keep.id, absorb.id)}:{max(keep.id, absorb.id)}"
         messages = _build_merge_messages(keep, absorb, variant=control_variant)
         base_metadata: dict = {"service": "clusterer", "operation": "merge", "ref_id": ref_id}
@@ -206,6 +207,7 @@ def _make_llm_merge_fn(settings: ClustererSettings) -> Callable[[Thread, Thread]
             {
                 "model": settings.clusterer_merge_llm_model,
                 "messages": messages,
+                "response_format": {"type": "json_object"},
                 "max_tokens": settings.clusterer_merge_llm_max_output_tokens,
                 "temperature": 0.0,
                 "timeout": settings.clusterer_llm_timeout_seconds,
@@ -216,9 +218,14 @@ def _make_llm_merge_fn(settings: ClustererSettings) -> Callable[[Thread, Thread]
 
         def attempt(call_kwargs: dict) -> CallOutcome:
             response = litellm.completion(**call_kwargs)
-            content = response.choices[0].message.content or ""
-            data = json.loads(content)
-            same_story = bool(data.get("same_story", False))
+            try:
+                content = response.choices[0].message.content
+                data = json.loads(content)
+            except (AttributeError, LookupError, TypeError, ValueError) as exc:
+                raise _MalformedMergeResponse("Invalid merge response") from exc
+            if not isinstance(data, dict) or type(data.get("same_story")) is not bool:
+                raise _MalformedMergeResponse("Merge response requires a boolean same_story")
+            same_story = data["same_story"]
             return CallOutcome(
                 status="ok",
                 value=same_story,
@@ -232,13 +239,16 @@ def _make_llm_merge_fn(settings: ClustererSettings) -> Callable[[Thread, Thread]
 
         try:
             control_outcome = attempt(control_kwargs)
+        except _MalformedMergeResponse:
+            logger.warning("Malformed LLM merge response for threads %s/%s; skipping merge", keep.id, absorb.id)
+            return MergeCheckResult.MALFORMED_RESPONSE
         except Exception:
             logger.exception(
                 "LLM merge check failed for threads %s/%s; skip merge (fail-open)",
                 keep.id,
                 absorb.id,
             )
-            return False
+            return MergeCheckResult.TRANSPORT_ERROR
 
         variant_messages: dict | None = None
         if decision is not None:
@@ -257,7 +267,7 @@ def _make_llm_merge_fn(settings: ClustererSettings) -> Callable[[Thread, Thread]
             control_variant=control_variant,
             variant_messages=variant_messages,
         )
-        return bool(control_outcome.value)
+        return MergeCheckResult.SAME_STORY if control_outcome.value else MergeCheckResult.NOT_SAME_STORY
 
     return llm_merge_fn
 
@@ -269,10 +279,60 @@ def _try_acquire_advisory_lock(session: Session) -> bool:
     return bool(result.scalar())
 
 
-def _release_advisory_lock(session: Session) -> None:
-    session.execute(
+def _release_advisory_lock(session: Session) -> bool:
+    result = session.execute(
         text("SELECT pg_advisory_unlock(:key)"), {"key": _ADVISORY_LOCK_KEY}
     )
+    return bool(result.scalar())
+
+
+def _owns_advisory_lock(session: Session) -> bool:
+    # Postgres stores a single bigint advisory key as two halves in pg_locks.
+    return bool(session.execute(
+        text(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks "
+            "WHERE locktype = 'advisory' AND pid = pg_backend_pid() "
+            "AND classid = 0 AND objid = CAST(:key AS oid) AND objsubid = 1 "
+            "AND mode = 'ExclusiveLock' AND granted)"
+        ),
+        {"key": _ADVISORY_LOCK_KEY},
+    ).scalar_one())
+
+
+def _stage_observation(
+    session: Session,
+    cadence: int,
+    previous: tuple[int, datetime] | None,
+) -> tuple[int, datetime]:
+    """Stage an interval, or a zero-duration start after a gap."""
+    # Keep ownership through the coverage commit after releasing the session lock.
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(:key)"), {"key": _ADVISORY_LOCK_KEY}
+    )
+    observed_at = datetime.now(timezone.utc)
+    started_at = observed_at
+    if previous is not None:
+        previous_id, previous_at = previous
+        if timedelta(0) <= observed_at - previous_at <= timedelta(
+            seconds=_COVERAGE_GAP_POLL_INTERVALS * cadence
+        ):
+            latest_id = session.scalar(
+                select(ClustererObservationCoverage.id)
+                .order_by(ClustererObservationCoverage.id.desc())
+                .limit(1)
+            )
+            # Another lock owner may have observed a cycle between our polls.
+            if latest_id == previous_id:
+                started_at = previous_at
+
+    interval = ClustererObservationCoverage(
+        started_at=started_at,
+        ended_at=observed_at,
+        heartbeat_interval_seconds=cadence,
+    )
+    session.add(interval)
+    session.flush()
+    return interval.id, observed_at
 
 
 def _check_and_clear_recluster_flag(session: Session) -> bool:
@@ -337,12 +397,15 @@ def _run_one_cycle(
     settings: ClustererSettings,
     session_factory,
     stop_event: threading.Event,
-) -> None:
-    # Dedicated session for the advisory lock.  Never commit it so the
-    # underlying connection stays checked out and the lock persists for the
-    # whole cycle.  Explicitly released in the finally block before close().
+    previous_observation: tuple[int, datetime] | None = None,
+) -> tuple[int, datetime] | None:
+    # Keep the connection checked out through the cycle. Coverage uses this
+    # transaction so the lock remains held through the observation commit.
     lock_session = session_factory()
     lock_acquired = False
+    cycle_healthy = True
+    pending_observation = None
+    observation = None
     try:
         lock_acquired = _try_acquire_advisory_lock(lock_session)
         if not lock_acquired:
@@ -407,6 +470,7 @@ def _run_one_cycle(
                     top_n = min(settings.clusterer_max_classifier_candidates, len(candidates))
                     result = classify_article(art, candidates[:top_n], work_session, settings)
                     if result.is_error:
+                        cycle_healthy = False
                         logger.warning(
                             "Classification error for article %d (%s); skipping — article stays unassigned for retry",
                             art.id,
@@ -428,6 +492,7 @@ def _run_one_cycle(
 
                 work_session.commit()
             except Exception:
+                cycle_healthy = False
                 work_session.rollback()
                 logger.exception("Error clustering article %d; skipping", article_id)
                 assigned_this_article = False
@@ -468,6 +533,7 @@ def _run_one_cycle(
                     thread.top_grade = top_grade_out
                     score_session.commit()
             except Exception:
+                cycle_healthy = False
                 score_session.rollback()
                 logger.exception("Error scoring thread %d; skipping", thread_id)
             finally:
@@ -481,6 +547,7 @@ def _run_one_cycle(
                 _set_dirty_flag(dirty_session)
                 dirty_session.commit()
             except Exception:
+                cycle_healthy = False
                 dirty_session.rollback()
                 logger.exception("Error setting dirty flag on cluster_state")
             finally:
@@ -494,6 +561,7 @@ def _run_one_cycle(
                 run_aging_pass(age_session, settings)
                 age_session.commit()
             except Exception:
+                cycle_healthy = False
                 age_session.rollback()
                 logger.exception("Thread aging pass failed; skipping")
             finally:
@@ -508,6 +576,7 @@ def _run_one_cycle(
             if recluster_triggered:
                 logger.info("recluster flag detected and reset; immediate cycle was triggered")
         except Exception:
+            cycle_healthy = False
             flag_session.rollback()
             logger.exception("Error checking recluster flag")
         finally:
@@ -530,6 +599,7 @@ def _run_one_cycle(
                     consolidate_trigger = "dirty-threshold"
                     changed_since_for_consolidation = last_consolidated_at
             except Exception:
+                cycle_healthy = False
                 logger.exception("Error checking consolidation eligibility")
             finally:
                 check_session.close()
@@ -558,18 +628,40 @@ def _run_one_cycle(
                     result.facts_consolidated,
                 )
             except Exception:
+                cycle_healthy = False
                 consol_session.rollback()
                 logger.exception("Consolidation pass failed; skipping")
             finally:
                 consol_session.close()
 
+        if cycle_healthy and not stop_event.is_set():
+            try:
+                if _owns_advisory_lock(lock_session):
+                    pending_observation = _stage_observation(
+                        lock_session, settings.clusterer_poll_interval_seconds, previous_observation,
+                    )
+                else:
+                    logger.warning("Clusterer lost the advisory lock before recording coverage")
+            except Exception:
+                logger.exception("Could not record clusterer observation coverage")
+
     finally:
         if lock_acquired:
             try:
-                _release_advisory_lock(lock_session)
+                released = _release_advisory_lock(lock_session)
             except Exception:
-                logger.exception("Error releasing advisory lock; connection may be tainted")
+                logger.exception("Error releasing clusterer advisory lock")
+                lock_session.invalidate()
+            else:
+                if released and pending_observation is not None:
+                    try:
+                        lock_session.commit()
+                        observation = pending_observation
+                    except Exception:
+                        logger.exception("Could not commit clusterer observation coverage")
         lock_session.close()
+
+    return observation
 
 
 def run_once(settings: ClustererSettings, session_factory=None) -> None:
@@ -598,10 +690,12 @@ def run(settings: ClustererSettings, session_factory=None) -> None:
 
     logger.info("Clusterer daemon starting (worker_id=%s)", worker_id)
 
+    previous_observation = None
     while not stop_event.is_set():
         try:
-            _run_one_cycle(settings, session_factory, stop_event)
+            previous_observation = _run_one_cycle(settings, session_factory, stop_event, previous_observation)
         except Exception:
+            previous_observation = None
             logger.exception("Unexpected error in poll iteration")
         stop_event.wait(timeout=settings.clusterer_poll_interval_seconds)
 

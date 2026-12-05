@@ -18,13 +18,15 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from enum import StrEnum
 from typing import Callable
+from uuid import uuid4
 
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session
 
 from aggregator_common.management import merge_threads
-from aggregator_common.models import Article, Thread, ThreadMembership, ThreadMergeVerdict
+from aggregator_common.models import Article, Thread, ThreadMembership, ThreadMergeDecision, ThreadMergeVerdict
 from aggregator_common.text_norm import normalize_entity
 from aggregator_clusterer.config import ClustererSettings
 from aggregator_clusterer.dedup import _normalize_title
@@ -40,6 +42,16 @@ class ConsolidationResult:
     pruned: int
     facts_consolidated: int = 0
     aged: int = 0
+
+
+class MergeCheckResult(StrEnum):
+    SAME_STORY = "same_story"
+    NOT_SAME_STORY = "not_same_story"
+    MALFORMED_RESPONSE = "malformed_response"
+    TRANSPORT_ERROR = "transport_error"
+
+
+MergeCheck = Callable[[Thread, Thread], MergeCheckResult | bool]
 
 
 _ENTITY_W = 0.40
@@ -86,8 +98,24 @@ def find_merge_candidates(
 ) -> list[tuple[int, int]]:
     """Return (keep_id, absorb_id) pairs whose similarity meets the merge floor.
 
-    keep_id is always the lower integer id; absorb_id the higher. Read-only —
-    does not modify any state.
+    keep_id is always the lower integer id.
+    """
+    return [
+        (keep_id, absorb_id)
+        for keep_id, absorb_id, _ in find_scored_merge_candidates(
+            session, settings, changed_since=changed_since, full_sweep=full_sweep,
+        )
+    ]
+
+
+def find_scored_merge_candidates(
+    session: Session,
+    settings: ClustererSettings,
+    *,
+    changed_since: datetime | None = None,
+    full_sweep: bool = False,
+) -> list[tuple[int, int, float]]:
+    """Return pairs with the exact composite used to admit and rank them.
 
     When changed_since is provided and settings.clusterer_incremental_merge is
     True (incremental mode), stale×stale pairs (both threads last_updated <
@@ -222,7 +250,7 @@ def find_merge_candidates(
 
     # Compute a composite similarity score for each relevant pair.
     floor = settings.clusterer_merge_similarity_floor
-    scored: list[tuple[float, int, int]] = []
+    scored: list[tuple[int, int, float]] = []
 
     for i, ta_t in enumerate(threads):
         for tb_t in threads[i + 1:]:
@@ -252,10 +280,10 @@ def find_merge_candidates(
             )
 
             if composite >= floor:
-                scored.append((composite, lo, hi))
+                scored.append((lo, hi, composite))
 
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return [(lo, hi) for _, lo, hi in scored]
+    scored.sort(key=lambda candidate: candidate[2], reverse=True)
+    return scored
 
 
 def _upsert_merge_verdict(session: Session, keep: Thread, absorb: Thread) -> None:
@@ -276,7 +304,7 @@ def _upsert_merge_verdict(session: Session, keep: Thread, absorb: Thread) -> Non
 def run_merge_pass(
     session: Session,
     settings: ClustererSettings,
-    llm_classify_fn: Callable[[Thread, Thread], bool],
+    llm_classify_fn: MergeCheck,
     *,
     changed_since: datetime | None = None,
     bypass_verdict_cache: bool = False,
@@ -290,22 +318,23 @@ def run_merge_pass(
        subject to clusterer_max_merge_checks.  High-precision: only triggered
        when the threshold is cleared.
 
-    2. **LLM-verdict pass** — iterates candidates from find_merge_candidates up
+    2. **LLM-verdict pass** — iterates scored candidates up
        to clusterer_max_merge_checks LLM calls.
 
     Returns the total number of merges performed.  llm_classify_fn is injectable
     so tests can stub the LLM call.
 
-    changed_since is forwarded to find_merge_candidates for incremental scoping.
+    changed_since is forwarded to candidate selection for incremental scoping.
     bypass_verdict_cache disables cache reads for this pass (used on explicit
     recluster so operators always get a fresh full evaluation).
     """
+    pass_id = uuid4()
     absorbed: set[int] = set()
     threshold = settings.clusterer_title_jaccard_threshold
     incremental = changed_since is not None and settings.clusterer_incremental_merge
     full_sweep = bypass_verdict_cache  # explicit recluster bypasses recency window
 
-    # Determine recency window for full passes (mirrors find_merge_candidates).
+    # Determine recency window for full passes (mirrors scored candidate selection).
     window_cutoff: datetime | None = None
     if not incremental and not full_sweep:
         window_cutoff = datetime.now(timezone.utc) - timedelta(
@@ -351,7 +380,21 @@ def run_merge_pass(
             title_jac = _jaccard(t1_tokens, t2_tokens)
             if title_jac >= threshold:
                 lo, hi = (t1.id, t2.id) if t1.id < t2.id else (t2.id, t1.id)
+                # Re-read and lock qualifying rows in ID order so a concurrent
+                # deletion cannot turn a recorded merge into a no-op.
+                keep = session.get(Thread, lo, populate_existing=True, with_for_update=True)
+                absorb = session.get(Thread, hi, populate_existing=True, with_for_update=True)
+                if keep is None or absorb is None:
+                    continue
                 merge_threads(session, lo, hi)
+                session.add(ThreadMergeDecision(
+                    pass_id=pass_id,
+                    keep_id=lo,
+                    absorb_id=hi,
+                    method="title",
+                    outcome="merged",
+                    decided_at=datetime.now(timezone.utc),
+                ))
                 absorbed.add(hi)
                 title_merges += 1
                 logger.info(
@@ -363,7 +406,8 @@ def run_merge_pass(
         logger.info("title pre-pass complete: %d auto-merge(s)", title_merges)
 
     # --- LLM-verdict pass ---
-    candidates = find_merge_candidates(
+    merge_floor = settings.clusterer_merge_similarity_floor
+    candidates = find_scored_merge_candidates(
         session, settings,
         changed_since=changed_since,
         full_sweep=full_sweep,
@@ -375,7 +419,7 @@ def run_merge_pass(
     llm_merges = 0
     cache_skips = 0
 
-    for keep_id, absorb_id in candidates:
+    for keep_id, absorb_id, candidate_score in candidates:
         if llm_calls >= max_checks:
             break
 
@@ -383,43 +427,67 @@ def run_merge_pass(
         if keep_id in absorbed or absorb_id in absorbed:
             continue
 
-        keep = session.get(Thread, keep_id)
-        absorb = session.get(Thread, absorb_id)
+        keep = session.get(Thread, keep_id, populate_existing=True, with_for_update=True)
+        absorb = session.get(Thread, absorb_id, populate_existing=True, with_for_update=True)
         if keep is None or absorb is None:
             continue
 
         # Cache lookup — skip the LLM call when a prior negative verdict exists
         # and neither thread has been updated since it was decided.
-        # Normalized key: keep_id=min, absorb_id=max (guaranteed by find_merge_candidates).
         if use_cache:
-            cache_key = (min(keep.id, absorb.id), max(keep.id, absorb.id))
-            verdict = session.get(ThreadMergeVerdict, cache_key)
+            verdict = session.get(ThreadMergeVerdict, (keep_id, absorb_id))
             if verdict is not None and (
                 keep.last_updated <= verdict.keep_last_updated
                 and absorb.last_updated <= verdict.absorb_last_updated
             ):
+                session.add(ThreadMergeDecision(
+                    pass_id=pass_id,
+                    keep_id=keep_id,
+                    absorb_id=absorb_id,
+                    method="cache",
+                    outcome="skipped",
+                    decided_at=datetime.now(timezone.utc),
+                ))
                 cache_skips += 1
                 continue
 
         llm_calls += 1
+        event = ThreadMergeDecision(
+            pass_id=pass_id,
+            keep_id=keep_id,
+            absorb_id=absorb_id,
+            method="llm",
+            candidate_score=candidate_score,
+            merge_floor=merge_floor,
+            prompt_variant=settings.clusterer_merge_prompt_variant,
+            model=settings.clusterer_merge_llm_model,
+        )
 
         try:
-            is_same = llm_classify_fn(keep, absorb)
+            result = llm_classify_fn(keep, absorb)
         except Exception:
             logger.exception(
                 "llm_classify_fn raised for threads %s/%s; skipping pair",
                 keep_id,
                 absorb_id,
             )
-            continue
-
-        if is_same:
-            merge_threads(session, keep_id, absorb_id)
-            absorbed.add(absorb_id)
-            llm_merges += 1
-            logger.info("merged thread %s into %s", absorb_id, keep_id)
-        elif use_cache:
-            _upsert_merge_verdict(session, keep, absorb)
+            event.outcome = MergeCheckResult.TRANSPORT_ERROR.value
+        else:
+            if isinstance(result, bool):
+                result = MergeCheckResult.SAME_STORY if result else MergeCheckResult.NOT_SAME_STORY
+            if result is MergeCheckResult.SAME_STORY:
+                merge_threads(session, keep_id, absorb_id)
+                event.outcome = "merged"
+                absorbed.add(absorb_id)
+                llm_merges += 1
+                logger.info("merged thread %s into %s", absorb_id, keep_id)
+            else:
+                event.outcome = result.value
+                # Production failures were previously returned as False and cached.
+                if use_cache:
+                    _upsert_merge_verdict(session, keep, absorb)
+        event.decided_at = datetime.now(timezone.utc)
+        session.add(event)
 
     total_merges = title_merges + llm_merges
     logger.info(
@@ -624,7 +692,7 @@ def run_aging_pass(session: Session, settings: ClustererSettings) -> int:
 def run_consolidation_pass(
     session: Session,
     settings: ClustererSettings,
-    llm_merge_fn: Callable[[Thread, Thread], bool],
+    llm_merge_fn: MergeCheck,
     llm_summarize_facts_fn: Callable[[int, list[str]], list[str] | None] | None = None,
     *,
     changed_since: datetime | None = None,
