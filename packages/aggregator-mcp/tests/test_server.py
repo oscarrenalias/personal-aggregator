@@ -52,6 +52,7 @@ EXPECTED_TOOLS = {
     "rerank",
     # LLM telemetry
     "llm_stats",
+    "daily_metrics",
 }
 
 EXPECTED_RESOURCE_TEMPLATES = {"article://{id}", "feed://{view}", "thread://{id}"}

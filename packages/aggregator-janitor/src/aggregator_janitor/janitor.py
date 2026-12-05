@@ -11,6 +11,7 @@ from aggregator_common.retention import (
     purge_expired_articles,
     purge_expired_briefs,
     purge_expired_llm_calls,
+    purge_expired_merge_observations,
     purge_expired_podcast_episodes,
     purge_expired_threads,
 )
@@ -30,7 +31,7 @@ def _release_advisory_lock(session, key: int) -> None:
 
 
 def _run_retention(settings: JanitorSettings, session_factory) -> None:
-    """Acquire the advisory lock, run all three purge helpers, commit, and release."""
+    """Run the retention sweep under the janitor advisory lock."""
     session = session_factory()
     lock_acquired = False
     try:
@@ -43,16 +44,23 @@ def _run_retention(settings: JanitorSettings, session_factory) -> None:
         threads_deleted = purge_expired_threads(session, settings.janitor_thread_retention_days)
         briefs_deleted = purge_expired_briefs(session, settings.janitor_brief_retention_days)
         llm_calls_deleted = purge_expired_llm_calls(session, settings.janitor_llm_telemetry_retention_days)
+        merge_decisions_deleted, coverage_deleted, coverage_trimmed = purge_expired_merge_observations(
+            session, settings.janitor_merge_observation_retention_days
+        )
         podcast_episodes_deleted = purge_expired_podcast_episodes(session, settings.janitor_podcast_retention_days)
 
         session.commit()
         logger.info(
-            "Retention sweep complete: articles=%d threads=%d briefs=%d llm_calls=%d podcast_episodes=%d",
+            "Retention sweep complete: articles=%d threads=%d briefs=%d llm_calls=%d podcast_episodes=%d "
+            "merge_decisions_deleted=%d coverage_deleted=%d coverage_trimmed=%d",
             articles_deleted,
             threads_deleted,
             briefs_deleted,
             llm_calls_deleted,
             podcast_episodes_deleted,
+            merge_decisions_deleted,
+            coverage_deleted,
+            coverage_trimmed,
         )
     except Exception:
         session.rollback()
