@@ -4,7 +4,7 @@ from enum import Enum as PyEnum
 from typing import List, Optional
 
 from sqlalchemy import BigInteger, Boolean, CheckConstraint, Date, Enum, Float, ForeignKey, Index, Integer, Numeric, Text, UniqueConstraint, func
-from sqlalchemy.dialects.postgresql import JSONB, TIMESTAMP, TSVECTOR, UUID
+from sqlalchemy.dialects.postgresql import DOUBLE_PRECISION, JSONB, TIMESTAMP, TSVECTOR, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.schema import Identity
 
@@ -325,6 +325,62 @@ class ThreadMergeVerdict(Base):
     keep_last_updated: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
     absorb_last_updated: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
     decided_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+
+
+class ThreadMergeDecision(Base):
+    """A committed observation for one canonically ordered pair in a merge pass."""
+
+    __tablename__ = "thread_merge_decisions"
+    __table_args__ = (
+        Index("ix_thread_merge_decisions_decided_at", "decided_at"),
+        UniqueConstraint("pass_id", "keep_id", "absorb_id", name="uq_thread_merge_decisions_pass_pair"),
+        CheckConstraint("keep_id < absorb_id", name="ck_thread_merge_decisions_ordered_pair"),
+        CheckConstraint(
+            "(method = 'title' AND outcome = 'merged') OR "
+            "(method = 'cache' AND outcome = 'skipped') OR "
+            "(method = 'llm' AND outcome IN "
+            "('merged', 'not_same_story', 'transport_error', 'malformed_response'))",
+            name="ck_thread_merge_decisions_method_outcome",
+        ),
+        CheckConstraint(
+            "method <> 'llm' OR (candidate_score IS NOT NULL AND merge_floor IS NOT NULL "
+            "AND prompt_variant IS NOT NULL AND model IS NOT NULL)",
+            name="ck_thread_merge_decisions_llm_context",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    pass_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    decided_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    # Historical IDs survive deletion of either thread.
+    keep_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    absorb_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    method: Mapped[str] = mapped_column(Text, nullable=False)
+    outcome: Mapped[str] = mapped_column(Text, nullable=False)
+    candidate_score: Mapped[Optional[float]] = mapped_column(DOUBLE_PRECISION, nullable=True)
+    merge_floor: Mapped[Optional[float]] = mapped_column(DOUBLE_PRECISION, nullable=True)
+    prompt_variant: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    model: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+
+class ClustererObservationCoverage(Base):
+    """Writer-observed UTC interval [started_at, ended_at), independent of decisions.
+
+    Equal bounds represent the first observation before any time span is covered.
+    """
+
+    __tablename__ = "clusterer_observation_coverage"
+    __table_args__ = (
+        Index("ix_clusterer_observation_coverage_started_at", "started_at"),
+        Index("ix_clusterer_observation_coverage_ended_at", "ended_at"),
+        CheckConstraint("started_at <= ended_at", name="ck_clusterer_observation_coverage_bounds"),
+        CheckConstraint("heartbeat_interval_seconds > 0", name="ck_clusterer_observation_coverage_cadence"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    ended_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    heartbeat_interval_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class LlmCall(Base):
