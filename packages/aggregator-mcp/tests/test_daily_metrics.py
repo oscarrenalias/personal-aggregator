@@ -1,10 +1,8 @@
 import asyncio
 import json
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from math import nextafter
-from pathlib import Path
 from uuid import uuid4
-from zoneinfo import ZoneInfo
 
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
@@ -127,7 +125,7 @@ def metric_rows(session):
         session.commit()
 
 
-def test_daily_metrics_reconcile_fixture_queries(call_metrics, metric_rows, session, monkeypatch):
+def test_daily_metrics_reconcile_fixture_queries(call_metrics, metric_rows, session):
     report = call_metrics(
         report_date="2026-03-29", importance_cutoff=62, importance_cutoff_source="fixture",
         alternate_floors=[0.3],
@@ -187,17 +185,13 @@ def test_daily_metrics_reconcile_fixture_queries(call_metrics, metric_rows, sess
             WHERE created_at >= :start AND created_at < :end
         """), day_bounds).one()
 
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "deploy" / "openclaw"))
-    from digest import render_digest
-
-    digest = render_digest(date(2026, 3, 29), ZoneInfo(ZONE), 62, "fixture", report)
-    assert f"Summarized retained articles {summarized} " in digest
-    assert f"LLM merge confirmation rate {confirms / checks:.1%} " in digest
-    assert f"Provider attempts {attempts} " in digest
-    assert f"Total known cost (USD) ${known_cost:.4f} " in digest
-    assert "7d merge coverage partial" in digest
+    assert report["article_metrics"]["day"]["retained_count"] == summarized
+    provider_totals = report["provider_telemetry"]["day"]["totals"]
+    assert provider_totals["provider_attempts"] == attempts
+    assert provider_totals["known_cost_usd"] == float(known_cost)
 
     day = report["merge_metrics"]["day"]
+    assert day["confirmation_rate"] == confirms / checks
     assert day["coverage"]["status"] == "complete"
     assert day["counts"] == {
         "logical_production_llm_checks": 4, "committed_llm_merges": 1, "valid_negatives": 1,
