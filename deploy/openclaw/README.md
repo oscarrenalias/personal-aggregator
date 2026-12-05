@@ -53,6 +53,178 @@ describe the job format.
 The operator owns the live MCP check, verified Telegram delivery, and the
 separate decision to enable each production occurrence.
 
+## Rollout and metric interpretation
+
+Deploy the schema migrations before relying on merge coverage: the rollout does
+not backfill historical merge decisions or clusterer coverage. The clusterer
+records a coverage interval each poll cycle (default cadence: 60 seconds) while
+it owns its advisory lock. Coverage is complete only when intervals cover every
+instant in the requested window. Any uncovered interval makes the window
+partial if some coverage exists, or unavailable if none exists; there is no
+small-gap grace threshold. Counts in a partial window are observed counts only,
+and the confirmation rate is unavailable. A covered window with no checks is a
+zero count with an unavailable rate.
+
+Merge decisions and coverage default to 30 days of retention, owned by the
+janitor (`JANITOR_MERGE_OBSERVATION_RETENTION_DAYS`). Keep this longer than the
+eight-day report horizon (day plus seven-day baseline) if reports may be delayed.
+Provider telemetry has its own janitor retention setting and is reported as
+recorded attempts with coverage unverified. Article and entity metrics use
+currently retained rows, counted by latest successful `summarized_at`; normal
+article retention can therefore change historical totals. None of these
+metrics reconstructs history after its source rows expire.
+
+The report pins a completed local calendar day in the configured IANA timezone
+and returns half-open UTC bounds (`start_utc` inclusive, `end_utc` exclusive) for
+the day and preceding seven days. The daylight-saving offset can make a local
+day 23 or 25 hours. For the default cutoff, the digest supplies inclusive
+importance score 62 and provenance `ADR-59c43247`; if the production cutoff
+changes, update both config fields to the verified value and source. Article
+importance share divides rows meeting the cutoff by retained rows with a score;
+entity share divides retained rows with non-empty entities by all retained
+rows. Merge confirmation rate divides committed production LLM merges by all
+logical production LLM checks, including negative and failed checks, only with
+complete coverage. Provider costs include only priced calls; unpriced call
+counts are shown, and telemetry completeness is unverified. Baseline additive
+values are daily means; rates use summed numerators divided by summed
+denominators. A zero denominator makes the rate unavailable. Current pipeline
+health is a point-in-time sample, not a daily total. Alternate-floor counts are
+filters over observed candidate scores and outcomes; they do not predict a
+historical replay because earlier merge choices change later candidates.
+
+## Configure and verify the private delivery
+
+On the Gateway host, install the repository's pinned MCP SDK in Python 3.12+.
+Copy the example config and edit the MCP endpoint, cutoff and source if needed,
+and Telegram routing values:
+
+```sh
+install -d -m 700 /var/lib/openclaw
+cp deploy/openclaw/digest-config.example.json /etc/openclaw/daily-metrics.json
+chmod 600 /etc/openclaw/daily-metrics.json
+```
+
+Set `receipt_db` to an absolute path on persistent local storage writable by
+the Gateway user. The example uses `/var/lib/openclaw/`; ensure the directory
+and database remain available to every digest process. Fill `telegram.agent_id`,
+`telegram.account_id` (use `default` explicitly when appropriate), and
+`telegram.private_chat_id` with the already paired owner's positive numeric
+chat ID. In OpenClaw, confirm `conversations.list` shows that exact account and
+chat as a direct conversation with no topic. The job checks this route again
+before delivery.
+
+First render without sending or touching receipts. The scheduled instant pins
+the occurrence; the report date is the previous local calendar day:
+
+```sh
+python deploy/openclaw/digest_job.py run --config /etc/openclaw/daily-metrics.json \
+  --scheduled-for 2026-12-05T08:00:00+02:00 --dry-run
+```
+
+For live verification, ask the connected OpenClaw agent to call its
+`daily_metrics` MCP tool with the same timezone, report date, cutoff and
+cutoff source, for example:
+
+```json
+{"timezone":"Europe/Helsinki","report_date":"2026-12-04","importance_cutoff":62,"importance_cutoff_source":"ADR-59c43247"}
+```
+
+Compare its returned `bounds.day` and `bounds.baseline` UTC values with the
+matching `day` and `baseline` sections printed by the configured dry-run. For
+an independent database check, take the exact `start_utc` and `end_utc` strings
+from those bounds and substitute them for `:start_utc` and `:end_utc` below.
+Run the same read-only aggregate for both windows (and compare the seven-day
+aggregate divided by seven for additive means):
+
+```sql
+BEGIN TRANSACTION READ ONLY;
+SELECT count(*) AS retained_articles,
+       count(*) FILTER (WHERE entities IS NOT NULL AND jsonb_typeof(entities) = 'array'
+                        AND jsonb_array_length(entities) > 0) AS populated_entities,
+       count(importance_score) AS graded,
+       count(*) FILTER (WHERE importance_score >= 62) AS meeting_cutoff
+FROM articles
+WHERE summarized_at >= TIMESTAMPTZ ':start_utc'
+  AND summarized_at <  TIMESTAMPTZ ':end_utc';
+
+SELECT method, outcome, count(*)
+FROM thread_merge_decisions
+WHERE decided_at >= TIMESTAMPTZ ':start_utc'
+  AND decided_at <  TIMESTAMPTZ ':end_utc'
+GROUP BY method, outcome ORDER BY method, outcome;
+
+SELECT arm, service, operation, model, count(*) AS attempts,
+       count(*) FILTER (WHERE status = 'error') AS errors,
+       count(*) FILTER (WHERE cost_usd IS NULL) AS unpriced,
+       sum(cost_usd) AS known_cost_usd
+FROM llm_calls
+WHERE created_at >= TIMESTAMPTZ ':start_utc'
+  AND created_at <  TIMESTAMPTZ ':end_utc'
+GROUP BY arm, service, operation, model ORDER BY arm, service, operation, model;
+ROLLBACK;
+```
+
+Compare merge counts only when the corresponding report coverage is complete;
+the SQL result alone does not establish coverage. Compare cost components only
+with the report's matching production/shadow and operation/model grouping.
+Provider rows may have expired independently, so their absence does not prove
+zero calls.
+
+## Telegram test, schedule, and ambiguous receipts
+
+After the live MCP comparison, run one live test for a due scheduled occurrence
+and verify it lands in the intended private DM:
+
+```sh
+python deploy/openclaw/digest_job.py run --config /etc/openclaw/daily-metrics.json \
+  --scheduled-for 2026-12-05T08:00:00+02:00 --live
+```
+
+Inspect the matching receipt before proceeding. Its key is the Telegram
+destination, timezone, and report date; a confirmed receipt includes the message
+ID and prevents a duplicate. The SQLite status can be inspected with:
+
+```sh
+sqlite3 /var/lib/openclaw/daily-metrics-receipts.sqlite3 \
+  'SELECT destination, timezone, report_date, status, updated_at, detail, message_id FROM receipts;'
+```
+
+Only after verifying that test and its receipt, separately enable the desired
+production occurrence. Generate the disabled 08:00 Europe/Helsinki definition,
+review it, then pass its JSON as params to OpenClaw `cron.add`:
+
+```sh
+python deploy/openclaw/digest_job.py definition \
+  --config /etc/openclaw/daily-metrics.json --local-date 2026-12-06
+```
+
+The definition is disabled by default; enabling it is an explicit operator
+step. Create one occurrence per intended run and keep its scheduled instant
+unchanged for any retry.
+
+If a receipt is `ambiguous`, do not rerun or clear it first. Check OpenClaw run
+history for the matching occurrence and operation ID, inspect the intended
+private chat and any queued delivery, then reconcile the evidence. If the
+message arrived, mark that receipt confirmed with the observed message ID; if
+you establish that dispatch never occurred, mark it unsent. Retry only after
+that determination, using the original `--scheduled-for` and timezone. An
+`unsent` status is written automatically only when the OpenClaw process could
+not be launched; uncertain acknowledgments remain ambiguous to prevent a
+duplicate.
+
+## Weekly grouping review
+
+Once a week, ask OpenClaw to call `list_threads` with
+`sort="recent"`, `limit=30`, sample recent threads across the returned set,
+and call `get_thread` for each selected thread ID to inspect all members. Record
+the date, thread IDs, member headlines/URLs, and two kinds of examples when
+found: one story split across multiple threads, and unrelated stories grouped
+into one thread. Keep this as a qualitative review of surfaced recent
+groupings; it is not a complete audit of all articles. When comparing merge
+prompts or models, use a fixed human-labelled offline evaluation set and the
+existing shadow/offline evaluation workflow. Production alternate-floor
+filters are not a prompt comparison or a replay.
+
 ## Receipts
 
 Use the same receipt database, Telegram account and chat, timezone, and
