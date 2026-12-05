@@ -38,9 +38,10 @@ numbers.
 1. In OpenClaw **Automations**, create a recurring agent turn with its own
    session. Select the reporting agent and use the prompt below. Set the cron
    expression to `0 8 * * *` and the timezone to `Europe/Helsinki` for the
-   default schedule of 08:00 local time. Before saving, set the automation's
-   **Active** toggle to off so the first save creates a paused job.
-   [OpenClaw automation schedules](https://docs.openclaw.ai/automation/cron-jobs/schedules)
+   default schedule of 08:00 local time. Before saving, open **Advanced** and
+   turn off **Turn on after creating** to save the job paused. If creating it
+   through the CLI, use `--disabled`.
+   [OpenClaw automation management](https://docs.openclaw.ai/automation/cron-jobs/managing-jobs#managing-jobs)
 2. Under **Send results**, choose delivery to a chat and select **Telegram**.
    Set the bot account ID explicitly (`default` if that is the account's ID)
    and enter the exact positive numeric chat ID of the owner's already paired,
