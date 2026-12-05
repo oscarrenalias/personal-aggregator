@@ -16,7 +16,7 @@ feature_root_id: B-63c125ba
 
 ## Objective
 
-Give OpenClaw one read-only MCP tool for a daily Personal Aggregator health, cost, and grouping report. Deliver a short digest to the owner's already verified private OpenClaw Telegram chat. Keep a weekly review focused on whether related coverage appears together in the recent thread view.
+Give OpenClaw one read-only MCP tool for a daily Personal Aggregator health, cost, and grouping report. Document how the operator can schedule a native OpenClaw agent turn to deliver a short digest to the owner's verified private Telegram DM. Keep a weekly review focused on whether related coverage appears together in the recent thread view.
 
 ## Context
 
@@ -30,7 +30,7 @@ Production uses rank prompt v3, an importance cutoff of 62, and a merge floor of
 - Add `daily_metrics` to the existing aggregator MCP server. Return the last completed calendar day and a baseline over the preceding seven completed days. Default to `Europe/Helsinki`, validate any timezone override and use explicit half-open UTC bounds computed from local calendar dates. Return stable structured fields, window boundaries and measurement availability. Keep queries bounded to the requested windows.
 - Count retained articles by latest successful `summarized_at`, including reranks. Label the count and entity coverage as based on retained rows. Compute the share above an explicitly sourced cutoff, or mark the share unavailable. Distinguish logical merge checks, confirmed outcomes, and provider attempts. Break out production and shadow spend by operation and model, including experiment-tagged controls in production and reporting the number of unpriced calls. Compare daily totals against the baseline daily mean, and compute baseline rates from aggregate numerators and denominators. A rate with no eligible denominator is unavailable. Distinguish current pipeline health from windowed metrics. Never infer unavailable worker settings from MCP defaults.
 - For alternate floors, show how many already checked candidates and successful merges scored below each proposed floor. Label this as a filter over observed checks, since earlier merge decisions change later candidates.
-- Deliver a reusable OpenClaw job definition and setup runbook for one daily digest from `daily_metrics`. Propose 08:00 Europe/Helsinki and use the explicitly configured private Telegram DM. Pin the reporting date for a retry and key deduplication by destination, timezone, and report date. Skip confirmed deliveries and surface ambiguous delivery for review rather than silently retrying. Keep the digest to aggregates. Implementation and test beads use fixtures or a dry run. The operator runs the live MCP check and one Telegram test before separately enabling the production schedule.
+- Deliver a [native OpenClaw setup runbook](../../deploy/openclaw/README.md) with a suggested prompt for an aggregate digest from `daily_metrics`, an MCP-only preview, and instructions for an explicit verified private Telegram DM. Recommend 08:00 Europe/Helsinki. The operator owns configuring OpenClaw, verifying delivery, enabling the schedule, and resolving uncertain deliveries using native run history and the private DM.
 - Document a weekly qualitative review using existing MCP reads of recent threads and their members. Sample for split stories or unrelated coverage grouped together. Use labeled evaluations for prompt comparisons, since configuration, inputs, and volume can change together in production.
 
 ## Requirements
@@ -57,21 +57,21 @@ The MCP server SHALL return windowed metrics for a completed local day and its p
 
 ### ADDED: aggregator-monitoring / Private Telegram digest
 
-The daily OpenClaw job SHALL use the aggregator MCP tool as its metrics source and send the report to the configured private Telegram destination.
+The runbook SHALL document how the operator configures a native OpenClaw agent turn to use `daily_metrics` as its metrics source and deliver its reply to the configured private Telegram DM.
 
 #### Scenario: Metrics are unavailable
 
-- **WHEN** the MCP request fails or the expected reporting window is unavailable
-- **THEN** the job reports the gap instead of presenting blank values as healthy zeroes
+- **WHEN** the MCP request fails or metrics for the requested window are unavailable
+- **THEN** the suggested prompt directs the agent to report the gap explicitly and to label partial counts as observed
 
 ## Verification
 
 - Test committed merges, negative and failed checks, title merges, and survival after thread deletion. Verify costs by operation and model against a controlled database fixture.
 - Test local-day boundaries, unavailable historical outcomes and days with zero eligible articles. Verify the alternate-floor counts use recorded scores and do not claim a historical replay.
-- Run an MCP smoke check through OpenClaw, compare a digest against a read-only database check, and verify one Telegram delivery before enabling the schedule.
+- Document a dry run through the OpenClaw Control UI that calls only `daily_metrics` and checks the report dates and coverage. The operator can verify private Telegram delivery separately before enabling recurrence.
 
 ## Scope
 
-This work adds observability and delivery. Merge behavior, ranking settings, and production access boundaries stay as established. No historical outcomes will be reconstructed from current thread state.
+This work adds observability and instructions for native OpenClaw delivery. Live OpenClaw configuration, scheduling, and sending are operator-owned. Merge behavior, ranking settings, and production access boundaries stay as established. Historical outcome counts use recorded decision events.
 
 Related decisions include ADR-05d319a8 (shared Postgres), ADR-68d3ed6a (janitor retention), ADR-9e36df3b (LLM telemetry), and ADR-f8cc0455 (labeled offline evaluation).
