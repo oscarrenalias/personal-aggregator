@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import asdict
-from datetime import datetime
-from typing import Optional
+from datetime import UTC, datetime
+from typing import Annotated, Optional
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
+from pydantic import Field
+from sqlalchemy import text
 
 import aggregator_common.management as management
 import aggregator_common.ops as ops
@@ -12,6 +15,12 @@ import aggregator_common.queries as queries
 from aggregator_common.db import get_session
 from aggregator_common.errors import ConflictError, NotFoundError
 from aggregator_mcp.config import McpSettings
+from aggregator_mcp.daily_metrics import (
+    DEFAULT_TIMEZONE,
+    build_daily_metrics,
+    report_dates,
+    validate_filters,
+)
 
 # Evaluated at import time, which is after load_env() per __main__.py import ordering.
 _settings = McpSettings()
@@ -689,6 +698,57 @@ def llm_stats(days: int = 7) -> dict:
     with get_session() as session:
         results = queries.llm_stats(session, days=days)
     return {"days": days, "stats": [asdict(r) for r in results]}
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+def daily_metrics(
+    timezone: Annotated[str, Field(description="IANA timezone for the local calendar")] = (
+        DEFAULT_TIMEZONE
+    ),
+    report_date: Annotated[str | None, Field(description="Completed local date (YYYY-MM-DD)")] = None,
+    importance_cutoff: Annotated[
+        int | None, Field(description="Inclusive reporting cutoff (0–100)", ge=0, le=100)
+    ] = None,
+    importance_cutoff_source: Annotated[
+        str | None, Field(description="Provenance for the cutoff, such as ADR-59c43247")
+    ] = None,
+    alternate_floors: Annotated[
+        list[float] | None, Field(description="Similarity floors (0–1) for filtering observed checks")
+    ] = None,
+) -> dict:
+    """Report one completed local day, its preceding seven days, and current pipeline health.
+
+    Omit report_date to report yesterday in the selected timezone. Provide a source
+    with an importance cutoff. Merge coverage and recorded provider pricing are
+    reported independently.
+    """
+    zone, dates, boundaries = report_dates(timezone, report_date, datetime.now(UTC))
+    source, floors = validate_filters(importance_cutoff, importance_cutoff_source, alternate_floors)
+    with get_session() as session:
+        # A concurrent janitor purge must affect both coverage and outcomes together.
+        session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+        report = build_daily_metrics(session, zone, dates, boundaries, importance_cutoff, source, floors)
+    with get_session() as session:
+        session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+        sampled_at = datetime.now(UTC)
+        report["current_health"] = {
+            "sampled_at_utc": sampled_at.isoformat(),
+            "pipeline": ops.pipeline_status(session),
+            "worker_settings": {
+                "status": "unavailable",
+                "reason": "These settings require a live configuration snapshot from their owning services.",
+                "unavailable": [
+                    "CLAIM_LEASE_SECONDS",
+                    "LLM_MODEL",
+                    "SUMMARIZE_RANK_PROMPT_VARIANT",
+                    "CLUSTERER_MERGE_SIMILARITY_FLOOR",
+                    "CLUSTERER_MERGE_LLM_MODEL",
+                    "CLUSTERER_MERGE_PROMPT_VARIANT",
+                    "WEB_IMPORTANT_THRESHOLD",
+                ],
+            },
+        }
+    return report
 
 
 @mcp.prompt()
