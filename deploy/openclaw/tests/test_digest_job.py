@@ -1,5 +1,6 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime
 from threading import Event
 
@@ -48,10 +49,7 @@ def test_definition_is_one_disabled_daily_command(monkeypatch, config, capsys):
 
 
 @pytest.mark.parametrize(("clock", "mode", "report_date"), [
-    ("2026-03-29T05:00:00+00:00", ["--daily"], "2026-03-28"),
-    ("2026-03-30T05:00:00+00:00", ["--daily"], "2026-03-29"),
-    ("2026-03-31T02:00:00+00:00", ["--daily"], "2026-03-29"),
-    ("2026-03-31T05:00:00+00:00", ["--daily"], "2026-03-30"),
+    ("2026-03-29T05:00:00+00:00", ["--scheduled-for", "2026-03-29T08:00:00+03:00"], "2026-03-28"),
     ("2026-04-02T05:00:00+00:00", ["--scheduled-for", OCCURRENCE], "2026-03-29"),
 ])
 def test_occurrence_pins_request(monkeypatch, config, clock, mode, report_date):
@@ -76,6 +74,54 @@ def test_occurrence_pins_request(monkeypatch, config, clock, mode, report_date):
     assert not (config.parent / "receipts.sqlite3").exists()
 
 
+@pytest.mark.parametrize("valid", [True, False])
+def test_delayed_daily_job_uses_gateway_due_slot(monkeypatch, config, capsys, valid):
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return datetime.fromisoformat("2026-04-02T05:01:00+00:00").astimezone(tz)
+
+    assert invoke(monkeypatch, "definition", "--config", config) == 0
+    job = json.loads(capsys.readouterr().out)
+    job.update(enabled=True, state={
+        "runningAtMs": int(FixedClock.now(digest_job.UTC).timestamp() * 1000),
+        "nextRunAtMs": int(datetime.fromisoformat(OCCURRENCE).timestamp() * 1000),
+    })
+    if not valid:
+        del job["state"]["nextRunAtMs"]
+
+    def gateway(method, params):
+        if method == "cron.list":
+            assert params == {
+                "query": job["name"], "scheduleKind": "cron", "includeDeliveryPreviews": False,
+            }
+            return {"jobs": [job], "hasMore": False}
+        assert valid
+        assert method == "conversations.list"
+        return dm_response()
+
+    def render(report_date, *_args):
+        assert valid
+        assert report_date.isoformat() == KEY[2]
+        return "fixture digest"
+
+    def deliver(receipts, key, destination, conversation, digest):
+        assert (key, destination, conversation, digest) == (KEY, CHAT, CONVERSATION, "fixture digest")
+        return "fixture delivery"
+
+    monkeypatch.setattr(digest_job, "datetime", FixedClock)
+    monkeypatch.setattr(digest_job, "gateway_call", gateway)
+    monkeypatch.setattr(digest_job, "render_report", render)
+    monkeypatch.setattr(digest_job, "deliver", deliver)
+    assert invoke(monkeypatch, "run", "--config", config, "--daily", "--timezone", ZONE, "--live") == int(not valid)
+    error = capsys.readouterr().err
+    if valid:
+        assert OCCURRENCE in error
+    else:
+        assert "Retry with --scheduled-for" in error
+        assert not (config.parent / "receipts.sqlite3").exists()
+
+
 @pytest.mark.parametrize(("response", "expected"), [
     ({"isError": True}, "Daily metrics unavailable • MCP request failed"),
     ({}, "Daily metrics unavailable • missing or mismatched day bounds"),
@@ -94,6 +140,10 @@ def test_render_from_fixture_without_delivery(monkeypatch, config, tmp_path, cap
                 "timezone": ZONE, "start_date": "2026-03-29", "end_date_exclusive": "2026-03-30",
                 "start_utc": "2026-03-28T22:00:00Z", "end_utc": "2026-03-29T21:00:00Z",
                 "calendar_days": 1,
+            }, "baseline": {
+                "timezone": ZONE, "start_date": "2026-03-22", "end_date_exclusive": "2026-03-29",
+                "start_utc": "2026-03-21T22:00:00Z", "end_utc": "2026-03-28T22:00:00Z",
+                "calendar_days": 7,
             }},
             "article_metrics": {"day": {"retained_count": 3}},
             "merge_metrics": {"day": {
@@ -109,21 +159,29 @@ def test_render_from_fixture_without_delivery(monkeypatch, config, tmp_path, cap
     output = capsys.readouterr().out
     assert expected in output
     if "bounds" in response:
+        assert "Day UTC • 2026-03-28T22:00:00+00:00 to 2026-03-29T21:00:00+00:00" in output
+        assert "Baseline UTC • 2026-03-21T22:00:00+00:00 to 2026-03-28T22:00:00+00:00" in output
         assert "Summarized retained articles 3" in output
         assert "Logical LLM merge checks 2" in output
         assert "Provider attempts 4" in output
     assert not (config.parent / "receipts.sqlite3").exists()
 
 
-@pytest.mark.parametrize("route", [{"kind": "group"}, {"threadId": 42}, {"accountId": "other"}])
+def dm_response(**route):
+    return {"conversations": [{
+        "channel": "telegram", "kind": "direct", "accountId": CHAT.account,
+        "target": CHAT.chat_id, "conversationRef": CONVERSATION, **route,
+    }]}
+
+
+@pytest.mark.parametrize("route", [
+    {"kind": "group"}, {"threadId": "42"}, {"accountId": "other"}, {"target": "1234"},
+])
 def test_mismatched_destination_cannot_send(monkeypatch, route):
     def list_only(method, params):
         assert method == "conversations.list"
-        assert params["accountId"] == CHAT.account
-        return {"conversations": [{
-            "channel": "telegram", "kind": "direct", "accountId": CHAT.account,
-            "target": CHAT.chat_id, "conversationRef": CONVERSATION, **route,
-        }]}
+        assert params == {"agentId": CHAT.agent, "channel": "telegram", "query": CHAT.chat_id, "limit": 100}
+        return dm_response(**route)
 
     monkeypatch.setattr(digest_job, "gateway_call", list_only)
     with pytest.raises(digest_job.JobError, match="did not resolve uniquely"):
@@ -177,6 +235,35 @@ def test_crash_after_dispatch_keeps_receipt_ambiguous(monkeypatch, tmp_path):
     assert len(sent) == 1
 
 
+def test_proven_unsent_retry_uses_new_gateway_operation(monkeypatch, tmp_path):
+    receipts = digest_job.DeliveryReceipts(tmp_path / "receipts.sqlite3")
+    operations = {}
+
+    def send(method, params):
+        assert method == "conversations.send"
+        operation = params["operationId"]
+        with closing(receipts.connect()) as db:
+            status, detail = db.execute("SELECT status, detail FROM receipts").fetchone()
+        assert status == "ambiguous"
+        assert operation in detail
+        assert operation not in operations
+        operations[operation] = params["message"]
+        if len(operations) == 1:
+            return {"status": "unknown", "conversationRef": CONVERSATION, "channel": "telegram"}
+        return {"status": "sent", "conversationRef": CONVERSATION, "channel": "telegram", "messageId": "42"}
+
+    monkeypatch.setattr(digest_job, "gateway_call", send)
+    with pytest.raises(digest_job.JobError, match="unconfirmed"):
+        digest_job.deliver(receipts, KEY, CHAT, CONVERSATION, "original digest")
+    with pytest.raises(digest_job.JobError, match="requires review"):
+        digest_job.deliver(receipts, KEY, CHAT, CONVERSATION, "refreshed digest")
+    receipts.finish(KEY, "unsent", "Fixture proves Gateway never dispatched")
+    restarted = digest_job.DeliveryReceipts(receipts.path)
+    assert digest_job.deliver(restarted, KEY, CHAT, CONVERSATION, "refreshed digest") == "Telegram delivery confirmed."
+    assert list(operations.values()) == ["original digest", "refreshed digest"]
+    assert restarted.status(KEY) == "confirmed"
+
+
 def test_invalid_config_blocks_route_and_send(monkeypatch, config, capsys):
     data = json.loads(config.read_text())
     data["telegram"]["private_chat_id"] = "-10012345"
@@ -208,10 +295,7 @@ def test_pinned_live_retry_skips_confirmed_gap_delivery(monkeypatch, config, cap
     def gateway(method, params):
         calls.append((method, params))
         if method == "conversations.list":
-            return {"conversations": [{
-                "channel": "telegram", "kind": "direct", "accountId": CHAT.account,
-                "target": CHAT.chat_id, "conversationRef": CONVERSATION,
-            }]}
+            return dm_response()
         assert method == "conversations.send"
         assert params["conversationRef"] == CONVERSATION
         assert "Daily metrics unavailable • MCP request failed" in params["message"]

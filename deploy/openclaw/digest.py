@@ -88,7 +88,7 @@ def render_health(health):
 
 def render_digest(
     report_date: date, zone: ZoneInfo, cutoff: int, cutoff_source: str,
-    report=None, *, request_error: Exception | None = None,
+    report=None, *, request_error: Exception | None = None, show_bounds: bool = False,
 ) -> str:
     lines = [f"Personal Aggregator • {report_date.isoformat()} ({zone.key})"]
     if request_error is not None or not isinstance(report, dict):
@@ -101,6 +101,15 @@ def render_digest(
         lines.extend(["Daily metrics unavailable • missing or mismatched day bounds", "", health])
         return "\n".join(lines)
     baseline_ok = bounds_match(field(bounds, "baseline"), report_date - timedelta(days=7), 7, zone)
+    if show_bounds:
+        day = field(bounds, "day")
+        lines.append(f"Day UTC • {instant(day['start_utc']).isoformat()} to {instant(day['end_utc']).isoformat()}")
+        if baseline_ok:
+            baseline = field(bounds, "baseline")
+            lines.append(
+                f"Baseline UTC • {instant(baseline['start_utc']).isoformat()} to "
+                f"{instant(baseline['end_utc']).isoformat()}"
+            )
     if baseline_ok:
         lines.append("7d reference • daily means and aggregate rates")
     else:

@@ -4,7 +4,6 @@ import argparse
 import asyncio
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
-from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -12,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 from urllib.parse import urlsplit
+from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from delivery_receipt import DeliveryReceipts
@@ -21,6 +21,8 @@ DEFAULT_ZONE = "Europe/Helsinki"
 DEFAULT_CUTOFF = 62
 DEFAULT_CUTOFF_SOURCE = "ADR-59c43247"
 DIGEST_TIME = time(8)
+DIGEST_JOB_NAME = "Personal Aggregator daily metrics"
+CONVERSATION_LIMIT = 100
 TELEGRAM_ID = re.compile(r"[1-9][0-9]{0,15}")
 
 
@@ -77,13 +79,15 @@ def resolve_private_dm(destination):
     try:
         result = gateway_call("conversations.list", {
             "agentId": destination.agent, "channel": "telegram",
-            "accountId": destination.account, "limit": 100,
+            "query": destination.chat_id, "limit": CONVERSATION_LIMIT,
         })
     except (OSError, OpenClawNotLaunched, ValueError, subprocess.SubprocessError) as exc:
         raise JobError("OpenClaw could not verify the configured private Telegram DM") from exc
     entries = field(result, "conversations")
     if not isinstance(entries, list):
         raise JobError("OpenClaw returned no verified Telegram conversations")
+    if len(entries) >= CONVERSATION_LIMIT:
+        raise JobError("OpenClaw Telegram lookup may be incomplete")
     matches = [
         entry["conversationRef"]
         for entry in entries
@@ -99,6 +103,60 @@ def resolve_private_dm(destination):
     if len(matches) != 1:
         raise JobError("Configured private Telegram DM did not resolve uniquely in OpenClaw")
     return matches[0]
+
+
+def daily_schedule(zone):
+    return {
+        "kind": "cron",
+        "expr": f"{DIGEST_TIME.minute} {DIGEST_TIME.hour} * * *",
+        "tz": zone.key,
+        "staggerMs": 0,
+    }
+
+
+def job_argv(config, zone, occurrence_args):
+    return [
+        sys.executable, str(Path(__file__).resolve()), "run",
+        "--config", str(config.resolve()), *occurrence_args, "--timezone", zone.key, "--live",
+    ]
+
+
+def scheduled_occurrence(config, zone):
+    # OpenClaw 2026.10.4 keeps the due slot in nextRunAtMs while the command runs.
+    error = "Could not identify the active daily occurrence. Retry with --scheduled-for."
+    try:
+        page = gateway_call("cron.list", {
+            "query": DIGEST_JOB_NAME, "scheduleKind": "cron", "includeDeliveryPreviews": False,
+        })
+    except (OSError, OpenClawNotLaunched, ValueError, subprocess.SubprocessError) as exc:
+        raise JobError(error) from exc
+    jobs = field(page, "jobs")
+    if not isinstance(jobs, list) or field(page, "hasMore") is not False:
+        raise JobError(error)
+    argv = job_argv(config, zone, ["--daily"])
+    schedule = daily_schedule(zone)
+    matches = [
+        job for job in jobs
+        if field(job, "name") == DIGEST_JOB_NAME
+        and field(job, "enabled") is True
+        and field(job, "schedule") == schedule
+        and field(job, "payload", "kind") == "command"
+        and field(job, "payload", "argv") == argv
+        and type(field(job, "state", "runningAtMs")) is int
+    ]
+    if len(matches) != 1:
+        raise JobError(error)
+    due = field(matches[0], "state", "nextRunAtMs")
+    started = field(matches[0], "state", "runningAtMs")
+    if type(due) is not int or not 0 < due <= started or due % 1000:
+        raise JobError(error)
+    try:
+        occurrence = datetime.fromtimestamp(due // 1000, UTC).astimezone(zone)
+    except (OSError, OverflowError, ValueError) as exc:
+        raise JobError(error) from exc
+    if occurrence.time() != DIGEST_TIME:
+        raise JobError(error)
+    return occurrence
 
 
 async def request_metrics(url, arguments):
@@ -128,7 +186,7 @@ def load_object(path):
     return value
 
 
-def render_report(report_date, zone, cutoff, source, url, fixture):
+def render_report(report_date, zone, cutoff, source, url, fixture, *, show_bounds=False):
     arguments = {
         "timezone": zone.key,
         "report_date": report_date.isoformat(),
@@ -141,20 +199,20 @@ def render_report(report_date, zone, cutoff, source, url, fixture):
             raise JobError("Fixture represents an MCP request failure")
     except Exception as exc:
         return render_digest(report_date, zone, cutoff, source, request_error=exc)
-    return render_digest(report_date, zone, cutoff, source, report)
+    return render_digest(report_date, zone, cutoff, source, report, show_bounds=show_bounds)
 
 
 def deliver(receipts, key, destination, conversation, digest):
-    reservation = receipts.reserve(key)
+    operation_id = f"daily-metrics-{uuid4().hex}"
+    reservation = receipts.reserve(key, operation_id)
     if reservation == "confirmed":
         return "Confirmed receipt found. Delivery skipped."
     if reservation == "ambiguous":
         raise JobError("Ambiguous delivery receipt requires review. Delivery skipped.")
 
-    operation_id = sha256(json.dumps(key).encode()).hexdigest()
     try:
         result = gateway_call("conversations.send", {
-            "agentId": destination.agent, "operationId": f"daily-metrics-{operation_id}",
+            "agentId": destination.agent, "operationId": operation_id,
             "conversationRef": conversation, "message": digest,
         })
     except OpenClawNotLaunched as exc:
@@ -192,16 +250,13 @@ def run_job(args):
         raise JobError("Configure both the importance cutoff and its source")
     if type(cutoff) is not int or not 0 <= cutoff <= 100 or not isinstance(source, str) or not source.strip():
         raise JobError("Invalid importance cutoff or source")
-    now = datetime.now(UTC)
     if args.daily:
-        local_now = now.astimezone(zone)
-        scheduled_day = local_now.date()
-        if local_now.time() < DIGEST_TIME:
-            scheduled_day -= timedelta(days=1)
-        occurrence = datetime.combine(scheduled_day, DIGEST_TIME, zone)
+        if not args.live or args.config is None:
+            raise JobError("Use --daily from the configured Gateway job or supply --scheduled-for.")
+        occurrence = scheduled_occurrence(args.config, zone)
     else:
         occurrence = instant(args.scheduled_for)
-    if occurrence is None or (args.live and occurrence > now):
+    if occurrence is None or (args.live and occurrence > datetime.now(UTC)):
         raise JobError("An offset-aware scheduled occurrence is required and must be due for live delivery")
     report_date = occurrence.astimezone(zone).date() - timedelta(days=1)
     url = config.get("mcp_url")
@@ -209,7 +264,7 @@ def run_job(args):
         if not isinstance(url, str) or urlsplit(url).scheme not in ("http", "https") or not urlsplit(url).hostname:
             raise JobError("Configure the aggregator MCP endpoint")
     if not args.live:
-        print(render_report(report_date, zone, cutoff, source.strip(), url, args.fixture))
+        print(render_report(report_date, zone, cutoff, source.strip(), url, args.fixture, show_bounds=True))
         return
 
     print(
@@ -237,13 +292,8 @@ def run_job(args):
 
 def job_definition(args):
     zone = ZoneInfo(load_object(args.config).get("timezone", DEFAULT_ZONE))
-    name = "Personal Aggregator daily metrics"
-    schedule = {
-        "kind": "cron",
-        "expr": f"{DIGEST_TIME.minute} {DIGEST_TIME.hour} * * *",
-        "tz": zone.key,
-        "staggerMs": 0,
-    }
+    name = DIGEST_JOB_NAME
+    schedule = daily_schedule(zone)
     occurrence_args = ["--daily"]
     if args.local_date is not None:
         scheduled_day = date.fromisoformat(args.local_date)
@@ -260,10 +310,8 @@ def job_definition(args):
         "deleteAfterRun": False,
         "payload": {
             "kind": "command",
-            "argv": [sys.executable, str(Path(__file__).resolve()), "run",
-                     "--config", str(args.config.resolve()), *occurrence_args,
-                     "--timezone", zone.key, "--live"],
-            "timeoutSeconds": 90,
+            "argv": job_argv(args.config, zone, occurrence_args),
+            "timeoutSeconds": 120,
         },
         "delivery": {"mode": "none"},
         "failureAlert": False,
@@ -276,7 +324,7 @@ def main():
     run = commands.add_parser("run")
     run.add_argument("--config", type=Path)
     occurrence = run.add_mutually_exclusive_group(required=True)
-    occurrence.add_argument("--daily", action="store_true", help="Use the latest due 08:00 local occurrence")
+    occurrence.add_argument("--daily", action="store_true", help="Use the active Gateway job's original due slot")
     occurrence.add_argument("--scheduled-for", help="Pin the original offset-aware occurrence for a retry")
     run.add_argument("--timezone", help="Timezone pinned by the job definition")
     mode = run.add_mutually_exclusive_group()

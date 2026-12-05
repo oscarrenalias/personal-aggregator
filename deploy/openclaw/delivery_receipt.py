@@ -37,7 +37,7 @@ class DeliveryReceipts:
             ).fetchone()
         return row[0] if row is not None else None
 
-    def reserve(self, key: tuple[str, str, str]) -> str:
+    def reserve(self, key: tuple[str, str, str], operation_id: str) -> str:
         """Return reserved to exactly one writer. Persist ambiguity before dispatch."""
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -48,11 +48,11 @@ class DeliveryReceipts:
                 return row[0]
             db.execute(
                 """
-                INSERT INTO receipts VALUES (?, ?, ?, 'ambiguous', ?, 'dispatch pending or interrupted', NULL)
+                INSERT INTO receipts VALUES (?, ?, ?, 'ambiguous', ?, ?, NULL)
                 ON CONFLICT (destination, timezone, report_date) DO UPDATE SET
                     status=excluded.status, updated_at=excluded.updated_at, detail=excluded.detail, message_id=NULL
                 """,
-                (*key, datetime.now(UTC).isoformat()),
+                (*key, datetime.now(UTC).isoformat(), f"Gateway operation {operation_id}"),
             )
             return "reserved"
 
@@ -60,7 +60,7 @@ class DeliveryReceipts:
         with closing(self.connect()) as db, db:
             changed = db.execute(
                 """
-                UPDATE receipts SET status=?, updated_at=?, detail=?, message_id=?
+                UPDATE receipts SET status=?, updated_at=?, detail=detail || '. ' || ?, message_id=?
                 WHERE destination=? AND timezone=? AND report_date=? AND status='ambiguous'
                 """,
                 (status, datetime.now(UTC).isoformat(), detail, message_id, *key),

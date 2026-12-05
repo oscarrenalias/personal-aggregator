@@ -1,9 +1,9 @@
 # Daily metrics digest
 
 Run the command on the OpenClaw Gateway host with Python 3.12 or later and the
-repository's MCP SDK version (currently `mcp==1.27.2`). Use an OpenClaw version
-that supports command automations and the `conversations.list` and
-`conversations.send` Gateway methods.
+repository's MCP SDK version (currently `mcp==1.27.2`). The job targets
+OpenClaw 2026.10.4 command automations and the `cron.list`,
+`conversations.list`, and `conversations.send` Gateway methods.
 
 Copy `digest-config.example.json` to an operator-managed path. Set the private
 aggregator MCP endpoint, a database path under a persistent local directory
@@ -41,9 +41,11 @@ python deploy/openclaw/digest_job.py definition \
 
 Use the emitted object as the params for `openclaw gateway call cron.add --params`.
 Register one disabled recurring definition. It runs daily at 08:00 in the
-configured timezone, which defaults to Europe/Helsinki. The command selects
-the latest due local 08:00 when it starts and reports the preceding local
-calendar day. It records the selected occurrence in the command output.
+configured timezone, which defaults to Europe/Helsinki. The command reads the
+original due slot (`state.nextRunAtMs`) from its active Gateway job and
+reports the preceding local calendar day, even if execution starts after a
+later 08:00. It records the pinned occurrence in the command output. If it
+cannot identify a unique active job and a due slot, it stops before delivery.
 Generate the definition on the Gateway host using the interpreter and paths
 that the Gateway can access. The command owns Telegram delivery and disables
 OpenClaw job announcements and failure alerts.
@@ -110,9 +112,18 @@ the Gateway user. The example uses `/var/lib/openclaw/`; ensure the directory
 and database remain available to every digest process. Fill `telegram.agent_id`,
 `telegram.account_id` (use `default` explicitly when appropriate), and
 `telegram.private_chat_id` with the already paired owner's positive numeric
-chat ID. In OpenClaw, confirm `conversations.list` shows that exact account and
-chat as a direct conversation with no topic. The job checks this route again
-before delivery.
+chat ID. Query the Gateway with the configured agent and chat ID. Substitute
+the configured values for `owner` and `123456789` in this example.
+
+```sh
+openclaw gateway call conversations.list --json \
+  --params '{"agentId":"owner","channel":"telegram","query":"123456789","limit":100}'
+```
+
+Confirm exactly one returned route has the configured `accountId` and exact
+`target` (the chat ID or `telegram:<chat-id>`), with `channel: telegram`,
+`kind: direct`, and no `threadId`. The job checks the same fields before
+delivery.
 
 First render without sending or touching receipts. The scheduled instant pins
 the occurrence; the report date is the previous local calendar day:
@@ -130,38 +141,48 @@ cutoff source, for example:
 {"timezone":"Europe/Helsinki","report_date":"2026-12-04","importance_cutoff":62,"importance_cutoff_source":"ADR-59c43247"}
 ```
 
-Compare its returned `bounds.day` and `bounds.baseline` UTC values with the
-matching `day` and `baseline` sections printed by the configured dry-run. For
-an independent database check, take the exact `start_utc` and `end_utc` strings
-from those bounds and substitute them for `:start_utc` and `:end_utc` below.
-Run the same read-only aggregate for both windows (and compare the seven-day
-aggregate divided by seven for additive means):
+Compare the returned `bounds.day` and `bounds.baseline` against the dry-run
+lines `Day UTC` and `Baseline UTC`. Treat equivalent UTC offsets such as `Z`
+and `+00:00` as the same instant. Resolve any missing or mismatched bounds
+before the Telegram check.
+
+Run the following in `psql` once for each window. Set `start_utc` and
+`end_utc` to that window's values from the verified MCP response and use the
+same `importance_cutoff` as the live request and digest config. These values
+illustrate the daily window above. Compare seven-day additive totals after
+dividing by seven. Compare rates using the full-window sums of their numerators
+and denominators.
 
 ```sql
+\set start_utc '2026-12-03T22:00:00Z'
+\set end_utc '2026-12-04T22:00:00Z'
+\set importance_cutoff 62
 BEGIN TRANSACTION READ ONLY;
 SELECT count(*) AS retained_articles,
        count(*) FILTER (WHERE CASE WHEN jsonb_typeof(entities) = 'array'
                                    THEN jsonb_array_length(entities) > 0 END) AS populated_entities,
        count(importance_score) AS graded,
-       count(*) FILTER (WHERE importance_score >= 62) AS meeting_cutoff
+       count(*) FILTER (WHERE importance_score >= :'importance_cutoff'::integer) AS meeting_cutoff
 FROM articles
-WHERE summarized_at >= TIMESTAMPTZ ':start_utc'
-  AND summarized_at <  TIMESTAMPTZ ':end_utc';
+WHERE summarized_at >= :'start_utc'::timestamptz
+  AND summarized_at <  :'end_utc'::timestamptz;
 
 SELECT method, outcome, count(*)
 FROM thread_merge_decisions
-WHERE decided_at >= TIMESTAMPTZ ':start_utc'
-  AND decided_at <  TIMESTAMPTZ ':end_utc'
+WHERE decided_at >= :'start_utc'::timestamptz
+  AND decided_at <  :'end_utc'::timestamptz
 GROUP BY method, outcome ORDER BY method, outcome;
 
-SELECT arm, service, operation, model, count(*) AS attempts,
+SELECT CASE WHEN arm IS NULL OR arm = 'control' THEN 'production'
+            ELSE 'shadow' END AS traffic,
+       service, operation, model, count(*) AS attempts,
        count(*) FILTER (WHERE status = 'error') AS errors,
        count(*) FILTER (WHERE cost_usd IS NULL) AS unpriced,
        sum(cost_usd) AS known_cost_usd
 FROM llm_calls
-WHERE created_at >= TIMESTAMPTZ ':start_utc'
-  AND created_at <  TIMESTAMPTZ ':end_utc'
-GROUP BY arm, service, operation, model ORDER BY arm, service, operation, model;
+WHERE created_at >= :'start_utc'::timestamptz
+  AND created_at <  :'end_utc'::timestamptz
+GROUP BY traffic, service, operation, model ORDER BY traffic, service, operation, model;
 ROLLBACK;
 ```
 
@@ -203,20 +224,20 @@ Enable the registered job with `openclaw automations enable <job-id>` after
 reviewing it. For a missed or proven unsent occurrence, use `run --live` with
 `--scheduled-for` set to the original offset-aware 08:00 instant and
 `--timezone` set to the original IANA timezone. Use the same config and receipt
-store as above. The recurring command selects the latest due occurrence, so
-use the explicit instant for retries even after the next 08:00. If you need a
-disabled one-shot definition for a specific local date, add `--local-date
+store as above. Use the explicit instant for retries even after the next 08:00.
+If you need a disabled one-shot definition for a specific local date, add `--local-date
 YYYY-MM-DD` to `definition`.
 
 If a receipt is `ambiguous`, do not rerun or clear it first. Check OpenClaw run
-history for the matching occurrence and operation ID, inspect the intended
-private chat and any queued delivery, then reconcile the evidence. If the
-message arrived, mark that receipt confirmed with the observed message ID; if
-you establish that dispatch never occurred, mark it unsent. Retry only after
-that determination, using the original `--scheduled-for` and timezone. An
-`unsent` status is written automatically only when the OpenClaw process could
-not be launched; uncertain acknowledgments remain ambiguous to prevent a
-duplicate.
+history for the matching occurrence and use the Gateway operation ID in the
+receipt detail to identify the attempt. Wait for the original process to exit
+and inspect the intended private chat and any queued delivery. If the message
+arrived, mark that receipt confirmed with the observed message ID. If you
+establish that dispatch never occurred and no delivery is pending, mark it
+unsent. An unsent retry uses a fresh Gateway operation ID so the Gateway can
+accept a newly rendered digest. Retry using the original `--scheduled-for` and
+timezone. The job marks a receipt unsent automatically only when it cannot
+launch the OpenClaw process. Uncertain acknowledgments leave it ambiguous.
 
 ## Weekly grouping review
 
