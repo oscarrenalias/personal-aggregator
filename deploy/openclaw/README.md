@@ -36,22 +36,23 @@ receipt database or invoking Telegram.
 
 ```sh
 python deploy/openclaw/digest_job.py definition \
-  --config /path/to/digest-config.json --local-date 2026-12-05
+  --config /path/to/digest-config.json
 ```
 
 Use the emitted object as the params for `openclaw gateway call cron.add --params`.
-Generate one disabled definition per daily 08:00 occurrence you plan to provision.
-Each definition uses an OpenClaw one-shot command and passes its scheduled
-instant and timezone explicitly to the digest. A late start or manual retry
-therefore keeps the same report date. Generate definitions on the Gateway host
-using the interpreter and paths that the Gateway can access. The command owns
-Telegram delivery and disables OpenClaw job announcements and failure alerts.
+Register one disabled recurring definition. It runs daily at 08:00 in the
+configured timezone, which defaults to Europe/Helsinki. The command selects
+the latest due local 08:00 when it starts and reports the preceding local
+calendar day. It records the selected occurrence in the command output.
+Generate the definition on the Gateway host using the interpreter and paths
+that the Gateway can access. The command owns Telegram delivery and disables
+OpenClaw job announcements and failure alerts.
 [OpenClaw automation schedules](https://docs.openclaw.ai/automation/cron-jobs/schedules)
 and [command payloads](https://docs.openclaw.ai/automation/cron-jobs/payloads)
 describe the job format.
 
 The operator owns the live MCP check, verified Telegram delivery, and the
-separate decision to enable each production occurrence.
+separate decision to enable the recurring job.
 
 ## Rollout and metric interpretation
 
@@ -139,8 +140,8 @@ aggregate divided by seven for additive means):
 ```sql
 BEGIN TRANSACTION READ ONLY;
 SELECT count(*) AS retained_articles,
-       count(*) FILTER (WHERE entities IS NOT NULL AND jsonb_typeof(entities) = 'array'
-                        AND jsonb_array_length(entities) > 0) AS populated_entities,
+       count(*) FILTER (WHERE CASE WHEN jsonb_typeof(entities) = 'array'
+                                   THEN jsonb_array_length(entities) > 0 END) AS populated_entities,
        count(importance_score) AS graded,
        count(*) FILTER (WHERE importance_score >= 62) AS meeting_cutoff
 FROM articles
@@ -189,18 +190,23 @@ sqlite3 /var/lib/openclaw/daily-metrics-receipts.sqlite3 \
   'SELECT destination, timezone, report_date, status, updated_at, detail, message_id FROM receipts;'
 ```
 
-Only after verifying that test and its receipt, separately enable the desired
-production occurrence. Generate the disabled 08:00 Europe/Helsinki definition,
-review it, then pass its JSON as params to OpenClaw `cron.add`:
+Only after verifying that test and its receipt, register and separately enable
+the production schedule. Generate the disabled daily definition, review it,
+then pass its JSON as params to OpenClaw `cron.add`:
 
 ```sh
 python deploy/openclaw/digest_job.py definition \
-  --config /etc/openclaw/daily-metrics.json --local-date 2026-12-06
+  --config /etc/openclaw/daily-metrics.json
 ```
 
-The definition is disabled by default; enabling it is an explicit operator
-step. Create one occurrence per intended run and keep its scheduled instant
-unchanged for any retry.
+Enable the registered job with `openclaw automations enable <job-id>` after
+reviewing it. For a missed or proven unsent occurrence, use `run --live` with
+`--scheduled-for` set to the original offset-aware 08:00 instant and
+`--timezone` set to the original IANA timezone. Use the same config and receipt
+store as above. The recurring command selects the latest due occurrence, so
+use the explicit instant for retries even after the next 08:00. If you need a
+disabled one-shot definition for a specific local date, add `--local-date
+YYYY-MM-DD` to `definition`.
 
 If a receipt is `ambiguous`, do not rerun or clear it first. Check OpenClaw run
 history for the matching occurrence and operation ID, inspect the intended

@@ -183,6 +183,7 @@ class TestShadowNoProductionTableWrites:
 
     def test_merge_shadow_leaves_threads_unchanged(self, db_session):
         """AC-9: merge shadow run must not write to threads or related tables."""
+        from aggregator_clusterer.consolidate import MergeCheckResult
         from aggregator_clusterer.worker import _make_llm_merge_fn
         from aggregator_clusterer.config import ClustererSettings
         from aggregator_common.models import Thread
@@ -205,7 +206,7 @@ class TestShadowNoProductionTableWrites:
             thread_count_after = db_session.execute(select(func.count()).select_from(Thread)).scalar()
 
         assert thread_count_after == thread_count_before, "merge shadow must not write to threads"
-        assert result is False  # same_story=False → don't merge
+        assert result is MergeCheckResult.NOT_SAME_STORY
 
     def test_facts_shadow_leaves_threads_unchanged(self, db_session):
         """AC-9: facts shadow run must not modify threads or write other production rows."""
@@ -404,7 +405,8 @@ class TestClustererStatusHandling:
         assert result.is_error is True
 
     def test_merge_fail_open_on_api_error(self, db_session):
-        """AC-3: merge api_error → fail-open returns False."""
+        """AC-3: a transport failure skips the merge."""
+        from aggregator_clusterer.consolidate import MergeCheckResult
         from aggregator_clusterer.worker import _make_llm_merge_fn
         from aggregator_clusterer.config import ClustererSettings
 
@@ -416,7 +418,7 @@ class TestClustererStatusHandling:
         with patch("litellm.completion", side_effect=RuntimeError("merge api error")):
             result = merge_fn(t1, t2)
 
-        assert result is False
+        assert result is MergeCheckResult.TRANSPORT_ERROR
 
     def test_facts_fail_open_on_api_error(self, db_session):
         """AC-3: facts api_error → fail-open returns None."""

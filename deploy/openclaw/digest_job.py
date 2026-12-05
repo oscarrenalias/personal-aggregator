@@ -1,4 +1,4 @@
-"""Generate or run a date-pinned OpenClaw daily metrics job."""
+"""Generate or run an OpenClaw daily metrics job."""
 
 import argparse
 import asyncio
@@ -20,6 +20,7 @@ from digest import field, instant, render_digest
 DEFAULT_ZONE = "Europe/Helsinki"
 DEFAULT_CUTOFF = 62
 DEFAULT_CUTOFF_SOURCE = "ADR-59c43247"
+DIGEST_TIME = time(8)
 TELEGRAM_ID = re.compile(r"[1-9][0-9]{0,15}")
 
 
@@ -191,8 +192,16 @@ def run_job(args):
         raise JobError("Configure both the importance cutoff and its source")
     if type(cutoff) is not int or not 0 <= cutoff <= 100 or not isinstance(source, str) or not source.strip():
         raise JobError("Invalid importance cutoff or source")
-    occurrence = instant(args.scheduled_for)
-    if occurrence is None or (args.live and occurrence > datetime.now(UTC)):
+    now = datetime.now(UTC)
+    if args.daily:
+        local_now = now.astimezone(zone)
+        scheduled_day = local_now.date()
+        if local_now.time() < DIGEST_TIME:
+            scheduled_day -= timedelta(days=1)
+        occurrence = datetime.combine(scheduled_day, DIGEST_TIME, zone)
+    else:
+        occurrence = instant(args.scheduled_for)
+    if occurrence is None or (args.live and occurrence > now):
         raise JobError("An offset-aware scheduled occurrence is required and must be due for live delivery")
     report_date = occurrence.astimezone(zone).date() - timedelta(days=1)
     url = config.get("mcp_url")
@@ -203,6 +212,11 @@ def run_job(args):
         print(render_report(report_date, zone, cutoff, source.strip(), url, args.fixture))
         return
 
+    print(
+        f"Scheduled occurrence {occurrence.astimezone(zone).isoformat()} ({zone.key})",
+        file=sys.stderr,
+        flush=True,
+    )
     destination = configured_destination(config)
     receipt_path = Path(config["receipt_db"])
     if not receipt_path.is_absolute():
@@ -222,20 +236,32 @@ def run_job(args):
 
 
 def job_definition(args):
-    scheduled_day = date.fromisoformat(args.local_date)
     zone = ZoneInfo(load_object(args.config).get("timezone", DEFAULT_ZONE))
-    occurrence = datetime.combine(scheduled_day, time(8), zone)
+    name = "Personal Aggregator daily metrics"
+    schedule = {
+        "kind": "cron",
+        "expr": f"{DIGEST_TIME.minute} {DIGEST_TIME.hour} * * *",
+        "tz": zone.key,
+        "staggerMs": 0,
+    }
+    occurrence_args = ["--daily"]
+    if args.local_date is not None:
+        scheduled_day = date.fromisoformat(args.local_date)
+        occurrence = datetime.combine(scheduled_day, DIGEST_TIME, zone)
+        name = f"{name} {scheduled_day.isoformat()}"
+        schedule = {"kind": "at", "at": occurrence.astimezone(UTC).isoformat()}
+        occurrence_args = ["--scheduled-for", occurrence.isoformat()]
     return {
-        "name": f"Personal Aggregator daily metrics {scheduled_day.isoformat()}",
+        "name": name,
         "enabled": False,
-        "schedule": {"kind": "at", "at": occurrence.astimezone(UTC).isoformat()},
+        "schedule": schedule,
         "sessionTarget": "isolated",
         "wakeMode": "now",
         "deleteAfterRun": False,
         "payload": {
             "kind": "command",
             "argv": [sys.executable, str(Path(__file__).resolve()), "run",
-                     "--config", str(args.config.resolve()), "--scheduled-for", occurrence.isoformat(),
+                     "--config", str(args.config.resolve()), *occurrence_args,
                      "--timezone", zone.key, "--live"],
             "timeoutSeconds": 90,
         },
@@ -249,7 +275,9 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run")
     run.add_argument("--config", type=Path)
-    run.add_argument("--scheduled-for", required=True)
+    occurrence = run.add_mutually_exclusive_group(required=True)
+    occurrence.add_argument("--daily", action="store_true", help="Use the latest due 08:00 local occurrence")
+    occurrence.add_argument("--scheduled-for", help="Pin the original offset-aware occurrence for a retry")
     run.add_argument("--timezone", help="Timezone pinned by the job definition")
     mode = run.add_mutually_exclusive_group()
     mode.add_argument("--live", action="store_true")
@@ -257,7 +285,7 @@ def main():
     mode.add_argument("--fixture", type=Path, help="Render a saved response without external calls")
     definition = commands.add_parser("definition")
     definition.add_argument("--config", required=True, type=Path)
-    definition.add_argument("--local-date", required=True, help="Local date of the 08:00 scheduled occurrence")
+    definition.add_argument("--local-date", help="Generate a one-shot definition for this local date")
     args = parser.parse_args()
     try:
         if args.command == "definition":
