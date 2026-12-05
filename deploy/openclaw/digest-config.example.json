@@ -1,0 +1,12 @@
+{
+  "timezone": "Europe/Helsinki",
+  "importance_cutoff": 62,
+  "importance_cutoff_source": "ADR-59c43247",
+  "mcp_url": "https://aggregator-mcp.example.invalid/mcp",
+  "receipt_db": "/var/lib/openclaw/daily-metrics-receipts.sqlite3",
+  "telegram": {
+    "agent_id": "",
+    "account_id": "",
+    "private_chat_id": ""
+  }
+}
