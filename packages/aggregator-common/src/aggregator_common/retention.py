@@ -1,6 +1,6 @@
 """Shared retention helpers for the janitor service.
 
-Each function accepts a caller-supplied session and returns a deleted-row count.
+Each function accepts a caller-supplied session and returns affected-row counts.
 None of them commit — callers are responsible for commit/rollback.
 """
 from __future__ import annotations
@@ -8,10 +8,19 @@ from __future__ import annotations
 import os
 from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
-from aggregator_common.models import Article, Brief, LlmCall, PodcastEpisode, Thread, ThreadMembership
+from aggregator_common.models import (
+    Article,
+    Brief,
+    ClustererObservationCoverage,
+    LlmCall,
+    PodcastEpisode,
+    Thread,
+    ThreadMembership,
+    ThreadMergeDecision,
+)
 
 
 def purge_expired_articles(session: Session, retention_days: int) -> int:
@@ -144,3 +153,24 @@ def purge_expired_llm_calls(session: Session, retention_days: int) -> int:
 
     session.execute(delete(LlmCall).where(LlmCall.id.in_(expired_ids)))
     return len(expired_ids)
+
+
+def purge_expired_merge_observations(session: Session, retention_days: int) -> tuple[int, int, int]:
+    """Return counts of decisions deleted, coverage intervals deleted, and intervals trimmed."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
+
+    decisions_deleted = session.execute(
+        delete(ThreadMergeDecision).where(ThreadMergeDecision.decided_at < cutoff)
+    ).rowcount
+    coverage_deleted = session.execute(
+        delete(ClustererObservationCoverage).where(ClustererObservationCoverage.ended_at <= cutoff)
+    ).rowcount
+    coverage_trimmed = session.execute(
+        update(ClustererObservationCoverage)
+        .where(
+            ClustererObservationCoverage.started_at < cutoff,
+            ClustererObservationCoverage.ended_at > cutoff,
+        )
+        .values(started_at=cutoff)
+    ).rowcount
+    return decisions_deleted, coverage_deleted, coverage_trimmed

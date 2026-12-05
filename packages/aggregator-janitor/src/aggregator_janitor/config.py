@@ -8,6 +8,9 @@ class JanitorSettings(BaseSettings):
     janitor_thread_retention_days: int = Field(30, description="Days to retain archived threads before permanent deletion")
     janitor_brief_retention_days: int = Field(30, description="Days to retain completed briefs before pruning")
     janitor_llm_telemetry_retention_days: int = Field(30, description="Days to retain LLM call telemetry rows before purging")
+    janitor_merge_observation_retention_days: int = Field(
+        30, ge=0, description="Days to retain merge decisions and clusterer observation coverage"
+    )
     janitor_podcast_retention_days: int = Field(7, description="Days to retain podcast episodes before purging (also removes MP3 files from disk)")
     janitor_run_hour: int = Field(4, description="Hour of day (in janitor_timezone) to run the retention sweep")
     janitor_timezone: str = Field("UTC", description="Timezone for scheduling the retention sweep")
