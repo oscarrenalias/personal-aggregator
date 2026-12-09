@@ -208,87 +208,6 @@ def test_positive_shadow_does_not_override_control(db_session, merge_pair, monke
     assert [call.kwargs["metadata"]["arm"] for call in provider.call_args_list] == ["control", "fixture-shadow"]
 
 
-def test_idle_cycles_record_startup_outage_and_restart(db_session, db_session_factory, monkeypatch):
-    initial = datetime(2026, 3, 29, 0, tzinfo=UTC)
-    clock = initial
-
-    class FixedClock(datetime):
-        @classmethod
-        def now(cls, tz):
-            return clock.astimezone(tz)
-
-    monkeypatch.setattr(worker, "datetime", FixedClock)
-    settings = ClustererSettings(clusterer_poll_interval_seconds=60)
-    stop = Event()
-    try:
-        previous = None
-        for seconds, restart in [(0, True), (60, False), (600, False), (660, False), (720, True)]:
-            clock = initial + timedelta(seconds=seconds)
-            previous = worker._run_one_cycle(settings, db_session_factory, stop, None if restart else previous)
-            assert previous is not None
-
-        coverage = db_session.execute(
-            select(ClustererObservationCoverage.started_at, ClustererObservationCoverage.ended_at)
-            .where(ClustererObservationCoverage.ended_at.between(initial, clock))
-            .order_by(ClustererObservationCoverage.id)
-        ).all()
-        assert [
-            (int((start - initial).total_seconds()), int((end - initial).total_seconds()))
-            for start, end in coverage
-        ] == [(0, 0), (0, 60), (600, 600), (600, 660), (720, 720)]
-    finally:
-        db_session.rollback()
-        db_session.execute(delete(ClustererObservationCoverage).where(
-            ClustererObservationCoverage.ended_at.between(initial, clock)
-        ))
-        db_session.commit()
-
-
-def test_candidate_threads_not_locked_during_llm_call(db_session, db_engine, merge_pair):
-    """A concurrent last_viewed_at stamp must not block on an in-flight merge check."""
-    keep, absorb, _, decisions = merge_pair
-    viewed_at = datetime.now(UTC)
-    stamped: list[int] = []
-
-    def check(keep_thread, absorb_thread):
-        # Simulate GET /threads/{id} while the merge LLM call is in flight.
-        with db_engine.connect() as conn:
-            conn.execute(text("SET LOCAL lock_timeout = '1s'"))
-            for thread_id in (keep, absorb):
-                conn.execute(
-                    text("UPDATE threads SET last_viewed_at = :ts WHERE id = :id"),
-                    {"ts": viewed_at, "id": thread_id},
-                )
-                stamped.append(thread_id)
-            conn.commit()
-        return MergeCheckResult.NOT_SAME_STORY
-
-    settings = ClustererSettings(clusterer_merge_verdict_cache=True)
-    assert consolidate.run_merge_pass(db_session, settings, check) == 0
-    db_session.commit()
-    assert stamped == [keep, absorb]
-    assert db_session.get(Thread, keep, populate_existing=True).last_viewed_at == viewed_at
-    row, = decisions()
-    assert (row.method, row.outcome) == ("llm", "not_same_story")
-
-
-def test_concurrently_deleted_thread_is_not_recorded_as_merged(db_session, db_engine, merge_pair):
-    keep, absorb, _, decisions = merge_pair
-
-    def check(keep_thread, absorb_thread):
-        # Janitor purge (or any writer) removes the absorb thread mid-check.
-        with db_engine.connect() as conn:
-            conn.execute(text("SET LOCAL lock_timeout = '1s'"))
-            conn.execute(text("DELETE FROM threads WHERE id = :id"), {"id": absorb})
-            conn.commit()
-        return MergeCheckResult.SAME_STORY
-
-    assert consolidate.run_merge_pass(db_session, ClustererSettings(), check) == 0
-    db_session.commit()
-    assert db_session.get(Thread, keep, populate_existing=True) is not None
-    assert [row.outcome for row in decisions() if row.outcome == "merged"] == []
-
-
 @pytest.fixture
 def coverage_clock(db_session, monkeypatch):
     """Patch worker.datetime with a controllable clock; clean coverage rows after."""
@@ -424,3 +343,84 @@ def test_downtime_beyond_threshold_breaks_coverage(db_session, db_session_factor
     assert _run_cycles(coverage_clock, db_session, db_session_factory, [0, 60, 241]) == [
         (0, 0), (0, 60), (241, 241),
     ]
+
+
+def test_idle_cycles_record_startup_outage_and_restart(db_session, db_session_factory, monkeypatch):
+    initial = datetime(2026, 3, 29, 0, tzinfo=UTC)
+    clock = initial
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return clock.astimezone(tz)
+
+    monkeypatch.setattr(worker, "datetime", FixedClock)
+    settings = ClustererSettings(clusterer_poll_interval_seconds=60)
+    stop = Event()
+    try:
+        previous = None
+        for seconds, restart in [(0, True), (60, False), (600, False), (660, False), (720, True)]:
+            clock = initial + timedelta(seconds=seconds)
+            previous = worker._run_one_cycle(settings, db_session_factory, stop, None if restart else previous)
+            assert previous is not None
+
+        coverage = db_session.execute(
+            select(ClustererObservationCoverage.started_at, ClustererObservationCoverage.ended_at)
+            .where(ClustererObservationCoverage.ended_at.between(initial, clock))
+            .order_by(ClustererObservationCoverage.id)
+        ).all()
+        assert [
+            (int((start - initial).total_seconds()), int((end - initial).total_seconds()))
+            for start, end in coverage
+        ] == [(0, 0), (0, 60), (600, 600), (600, 660), (720, 720)]
+    finally:
+        db_session.rollback()
+        db_session.execute(delete(ClustererObservationCoverage).where(
+            ClustererObservationCoverage.ended_at.between(initial, clock)
+        ))
+        db_session.commit()
+
+
+def test_candidate_threads_not_locked_during_llm_call(db_session, db_engine, merge_pair):
+    """A concurrent last_viewed_at stamp must not block on an in-flight merge check."""
+    keep, absorb, _, decisions = merge_pair
+    viewed_at = datetime.now(UTC)
+    stamped: list[int] = []
+
+    def check(keep_thread, absorb_thread):
+        # Simulate GET /threads/{id} while the merge LLM call is in flight.
+        with db_engine.connect() as conn:
+            conn.execute(text("SET LOCAL lock_timeout = '1s'"))
+            for thread_id in (keep, absorb):
+                conn.execute(
+                    text("UPDATE threads SET last_viewed_at = :ts WHERE id = :id"),
+                    {"ts": viewed_at, "id": thread_id},
+                )
+                stamped.append(thread_id)
+            conn.commit()
+        return MergeCheckResult.NOT_SAME_STORY
+
+    settings = ClustererSettings(clusterer_merge_verdict_cache=True)
+    assert consolidate.run_merge_pass(db_session, settings, check) == 0
+    db_session.commit()
+    assert stamped == [keep, absorb]
+    assert db_session.get(Thread, keep, populate_existing=True).last_viewed_at == viewed_at
+    row, = decisions()
+    assert (row.method, row.outcome) == ("llm", "not_same_story")
+
+
+def test_concurrently_deleted_thread_is_not_recorded_as_merged(db_session, db_engine, merge_pair):
+    keep, absorb, _, decisions = merge_pair
+
+    def check(keep_thread, absorb_thread):
+        # Janitor purge (or any writer) removes the absorb thread mid-check.
+        with db_engine.connect() as conn:
+            conn.execute(text("SET LOCAL lock_timeout = '1s'"))
+            conn.execute(text("DELETE FROM threads WHERE id = :id"), {"id": absorb})
+            conn.commit()
+        return MergeCheckResult.SAME_STORY
+
+    assert consolidate.run_merge_pass(db_session, ClustererSettings(), check) == 0
+    db_session.commit()
+    assert db_session.get(Thread, keep, populate_existing=True) is not None
+    assert [row.outcome for row in decisions() if row.outcome == "merged"] == []
