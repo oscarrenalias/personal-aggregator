@@ -205,3 +205,140 @@ def test_idle_cycles_record_startup_outage_and_restart(db_session, db_session_fa
             ClustererObservationCoverage.ended_at.between(initial, clock)
         ))
         db_session.commit()
+
+
+@pytest.fixture
+def coverage_clock(db_session, monkeypatch):
+    """Patch worker.datetime with a controllable clock; clean coverage rows after."""
+    initial = datetime(2026, 4, 5, 0, tzinfo=UTC)
+    state = {"now": initial}
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return state["now"].astimezone(tz) if tz else state["now"]
+
+    monkeypatch.setattr(worker, "datetime", FixedClock)
+    state["initial"] = initial
+    yield state
+    db_session.rollback()
+    db_session.execute(delete(ClustererObservationCoverage).where(
+        ClustererObservationCoverage.ended_at.between(initial, initial + timedelta(days=1))
+    ))
+    db_session.commit()
+
+
+def _run_cycles(state, db_session, db_session_factory, schedule, hooks=None):
+    """Run cycles at the given second offsets; hooks maps index -> callable run before that cycle."""
+    settings = ClustererSettings(clusterer_poll_interval_seconds=60)
+    stop = Event()
+    previous = None
+    for index, seconds in enumerate(schedule):
+        state["now"] = state["initial"] + timedelta(seconds=seconds)
+        if hooks and index in hooks:
+            hooks[index]()
+        previous = worker._run_one_cycle(settings, db_session_factory, stop, previous)
+    initial = state["initial"]
+    return [
+        (int((start - initial).total_seconds()), int((end - initial).total_seconds()))
+        for start, end in db_session.execute(
+            select(ClustererObservationCoverage.started_at, ClustererObservationCoverage.ended_at)
+            .where(ClustererObservationCoverage.ended_at.between(initial, initial + timedelta(days=1)))
+            .order_by(ClustererObservationCoverage.id)
+        ).all()
+    ]
+
+
+def test_classification_error_does_not_break_coverage(db_session, db_session_factory, coverage_clock, monkeypatch):
+    from aggregator_clusterer.classification import _error_result
+    from .conftest import make_article, make_source
+
+    article = make_article(db_session, source_id=make_source(db_session).id, dedup_key=f"cov-{uuid4()}")
+    article_id = article.id
+    monkeypatch.setattr(worker, "list_unassigned_ready_articles",
+                        lambda *a, **k: [SimpleNamespace(id=article_id)])
+    monkeypatch.setattr(worker, "is_section_title_blocked", lambda *a: False)
+    monkeypatch.setattr(worker, "check_duplicate", lambda *a: None)
+    monkeypatch.setattr(worker, "get_candidates", lambda *a: [])
+    monkeypatch.setattr(worker, "classify_article", lambda *a: _error_result())
+
+    assert _run_cycles(coverage_clock, db_session, db_session_factory, [0, 60]) == [(0, 0), (0, 60)]
+
+
+def test_aging_error_does_not_break_coverage(db_session, db_session_factory, coverage_clock, monkeypatch):
+    def failing_aging(*_a):
+        raise RuntimeError("fixture aging failure")
+
+    monkeypatch.setattr(worker, "run_aging_pass", failing_aging)
+    assert _run_cycles(coverage_clock, db_session, db_session_factory, [0, 60]) == [(0, 0), (0, 60)]
+
+
+def test_long_healthy_cycle_extends_coverage(db_session, db_session_factory, coverage_clock, monkeypatch):
+    # The second cycle starts one poll interval after the first ends, then its
+    # body takes 10 minutes (> 3x the 60 s poll interval).
+    def slow_aging(*_a):
+        coverage_clock["now"] += timedelta(seconds=600)
+
+    monkeypatch.setattr(worker, "run_aging_pass", slow_aging)
+    # cycle 0: 0 -> 600; cycle 1 starts at 660 -> ends 1260; cycle 2 starts 1320 -> 1920
+    assert _run_cycles(coverage_clock, db_session, db_session_factory, [0, 660, 1320]) == [
+        (600, 600), (600, 1260), (600, 1920),
+    ]
+
+
+def test_failed_consolidation_pass_breaks_coverage(db_session, db_session_factory, coverage_clock, monkeypatch):
+    calls = {"n": 0}
+
+    def flaky_consolidation(*_a, **_k):
+        calls["n"] += 1
+        raise RuntimeError("fixture consolidation rollback")
+
+    eligible = {"value": False}
+    monkeypatch.setattr(worker, "_check_should_consolidate", lambda *a: (eligible["value"], None))
+    monkeypatch.setattr(worker, "run_consolidation_pass", flaky_consolidation)
+
+    def enable():
+        eligible["value"] = True
+
+    def disable():
+        eligible["value"] = False
+
+    coverage = _run_cycles(coverage_clock, db_session, db_session_factory, [0, 60, 120],
+                           hooks={1: enable, 2: disable})
+    assert calls["n"] == 1
+    # Cycle at 60 recorded nothing; cycle at 120 restarts with a zero-duration interval.
+    assert coverage == [(0, 0), (120, 120)]
+
+
+def test_consolidation_eligibility_error_breaks_coverage(db_session, db_session_factory, coverage_clock, monkeypatch):
+    failing = {"value": False}
+
+    def check(*_a):
+        if failing["value"]:
+            raise RuntimeError("fixture eligibility failure")
+        return False, None
+
+    monkeypatch.setattr(worker, "_check_should_consolidate", check)
+    coverage = _run_cycles(
+        coverage_clock, db_session, db_session_factory, [0, 60, 120],
+        hooks={1: lambda: failing.update(value=True), 2: lambda: failing.update(value=False)},
+    )
+    assert coverage == [(0, 0), (120, 120)]
+
+
+def test_lost_advisory_lock_breaks_coverage(db_session, db_session_factory, coverage_clock, monkeypatch):
+    owns = {"value": True}
+    real_owns = worker._owns_advisory_lock
+    monkeypatch.setattr(worker, "_owns_advisory_lock", lambda s: owns["value"] and real_owns(s))
+    coverage = _run_cycles(
+        coverage_clock, db_session, db_session_factory, [0, 60, 120],
+        hooks={1: lambda: owns.update(value=False), 2: lambda: owns.update(value=True)},
+    )
+    assert coverage == [(0, 0), (120, 120)]
+
+
+def test_downtime_beyond_threshold_breaks_coverage(db_session, db_session_factory, coverage_clock):
+    # 181 s idle between cycles exceeds 3 x 60 s.
+    assert _run_cycles(coverage_clock, db_session, db_session_factory, [0, 60, 241]) == [
+        (0, 0), (0, 60), (241, 241),
+    ]

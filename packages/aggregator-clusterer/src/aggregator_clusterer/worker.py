@@ -303,18 +303,29 @@ def _stage_observation(
     session: Session,
     cadence: int,
     previous: tuple[int, datetime] | None,
+    cycle_started_at: datetime | None = None,
 ) -> tuple[int, datetime]:
-    """Stage an interval, or a zero-duration start after a gap."""
+    """Stage an interval, or a zero-duration start after a gap.
+
+    Continuity is judged by the idle time between the previous observation
+    and the start of this cycle, not by the total elapsed time to now: a
+    healthy cycle that runs long (LLM classification, merge checks, a
+    recluster full sweep) is still continuous coverage. Only the wait between
+    cycles is bounded by ``_COVERAGE_GAP_POLL_INTERVALS * cadence``.
+    """
     # Keep ownership through the coverage commit after releasing the session lock.
     session.execute(
         text("SELECT pg_advisory_xact_lock(:key)"), {"key": _ADVISORY_LOCK_KEY}
     )
     observed_at = datetime.now(timezone.utc)
+    if cycle_started_at is None:
+        cycle_started_at = observed_at
     started_at = observed_at
     if previous is not None:
         previous_id, previous_at = previous
-        if timedelta(0) <= observed_at - previous_at <= timedelta(
-            seconds=_COVERAGE_GAP_POLL_INTERVALS * cadence
+        if previous_at <= cycle_started_at <= observed_at and (
+            cycle_started_at - previous_at
+            <= timedelta(seconds=_COVERAGE_GAP_POLL_INTERVALS * cadence)
         ):
             latest_id = session.scalar(
                 select(ClustererObservationCoverage.id)
@@ -403,7 +414,12 @@ def _run_one_cycle(
     # transaction so the lock remains held through the observation commit.
     lock_session = session_factory()
     lock_acquired = False
-    cycle_healthy = True
+    # Coverage means "the clusterer was alive, held the lock, and any merge
+    # pass it ran recorded its decisions". Only failures that can lose merge
+    # decisions clear this flag; per-article classification/clustering errors,
+    # thread scoring, the dirty flag, aging and the recluster-flag check are
+    # logged but do not invalidate the interval.
+    merge_recording_intact = True
     pending_observation = None
     observation = None
     try:
@@ -411,6 +427,7 @@ def _run_one_cycle(
         if not lock_acquired:
             logger.debug("Advisory lock unavailable; skipping cycle (another instance running)")
             return
+        cycle_started_at = datetime.now(tz=timezone.utc)
 
         since = datetime.now(tz=timezone.utc) - timedelta(
             days=settings.clusterer_candidate_window_days_slow
@@ -470,7 +487,6 @@ def _run_one_cycle(
                     top_n = min(settings.clusterer_max_classifier_candidates, len(candidates))
                     result = classify_article(art, candidates[:top_n], work_session, settings)
                     if result.is_error:
-                        cycle_healthy = False
                         logger.warning(
                             "Classification error for article %d (%s); skipping — article stays unassigned for retry",
                             art.id,
@@ -492,7 +508,6 @@ def _run_one_cycle(
 
                 work_session.commit()
             except Exception:
-                cycle_healthy = False
                 work_session.rollback()
                 logger.exception("Error clustering article %d; skipping", article_id)
                 assigned_this_article = False
@@ -533,7 +548,6 @@ def _run_one_cycle(
                     thread.top_grade = top_grade_out
                     score_session.commit()
             except Exception:
-                cycle_healthy = False
                 score_session.rollback()
                 logger.exception("Error scoring thread %d; skipping", thread_id)
             finally:
@@ -547,7 +561,6 @@ def _run_one_cycle(
                 _set_dirty_flag(dirty_session)
                 dirty_session.commit()
             except Exception:
-                cycle_healthy = False
                 dirty_session.rollback()
                 logger.exception("Error setting dirty flag on cluster_state")
             finally:
@@ -561,7 +574,6 @@ def _run_one_cycle(
                 run_aging_pass(age_session, settings)
                 age_session.commit()
             except Exception:
-                cycle_healthy = False
                 age_session.rollback()
                 logger.exception("Thread aging pass failed; skipping")
             finally:
@@ -576,7 +588,6 @@ def _run_one_cycle(
             if recluster_triggered:
                 logger.info("recluster flag detected and reset; immediate cycle was triggered")
         except Exception:
-            cycle_healthy = False
             flag_session.rollback()
             logger.exception("Error checking recluster flag")
         finally:
@@ -599,7 +610,10 @@ def _run_one_cycle(
                     consolidate_trigger = "dirty-threshold"
                     changed_since_for_consolidation = last_consolidated_at
             except Exception:
-                cycle_healthy = False
+                # A merge pass that should have run may have been skipped, so
+                # this cycle cannot vouch that all merge decisions were
+                # recorded; treat it as a coverage gap.
+                merge_recording_intact = False
                 logger.exception("Error checking consolidation eligibility")
             finally:
                 check_session.close()
@@ -628,17 +642,21 @@ def _run_one_cycle(
                     result.facts_consolidated,
                 )
             except Exception:
-                cycle_healthy = False
+                # Rolled-back merge decisions are lost: break coverage.
+                merge_recording_intact = False
                 consol_session.rollback()
                 logger.exception("Consolidation pass failed; skipping")
             finally:
                 consol_session.close()
 
-        if cycle_healthy and not stop_event.is_set():
+        if merge_recording_intact and not stop_event.is_set():
             try:
                 if _owns_advisory_lock(lock_session):
                     pending_observation = _stage_observation(
-                        lock_session, settings.clusterer_poll_interval_seconds, previous_observation,
+                        lock_session,
+                        settings.clusterer_poll_interval_seconds,
+                        previous_observation,
+                        cycle_started_at,
                     )
                 else:
                     logger.warning("Clusterer lost the advisory lock before recording coverage")
