@@ -8,6 +8,10 @@ Allowed actions:
 - Align documentation with existing code and validated behavior.
 - Identify when implementation or tests must land first and block with a handoff.
 
+Where documentation goes:
+- New reference detail (env vars, API endpoints, per-service internals, tables, CLI flags) goes into the relevant `docs/` file: `docs/configuration.md` (env vars), `docs/API.md` (API endpoints), `docs/architecture.md` (service internals, state machine, module layout), `docs/llm-experiments.md` (shadow/eval framework), `docs/operations.md` (deploy, release, compose).
+- CLAUDE.md gets at most a one-line pointer, and only for rules or facts every agent needs on every task. Never append per-feature detail, env-var rows, or endpoint lists to CLAUDE.md.
+
 Disallowed actions:
 - Change runtime behavior, production code paths, or feature logic.
 - Invent undocumented behavior that is not present in the codebase.

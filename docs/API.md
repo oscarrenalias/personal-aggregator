@@ -5,7 +5,9 @@ API (mobile/iOS app, the terminal `aggregator-tui`, scripts). The API is a
 read-mostly REST surface mounted at **`/api/v1`** inside the `web` service.
 
 > For deeper architecture (services, state machine, clustering) see
-> [`../CLAUDE.md`](../CLAUDE.md). This file is the client-facing contract.
+> [`architecture.md`](architecture.md). This file is the client-facing contract;
+> the [server-side implementation map](#server-side-implementation-map) at the end
+> is for developers working on `aggregator-api` itself.
 
 ## Base URL
 
@@ -100,6 +102,12 @@ middleware so every request carries them.
 | `GET /sources` | All feed sources; each item includes `has_new` (bool) and `has_priority` (bool) activity signals matching the web sidebar | — |
 | `GET /categories` | All categories; each item includes `has_priority` (bool) and `last_activity` (ISO-8601 string or null) activity signals matching the web sidebar | — |
 | `GET /interest-profile` | Current interest-profile text | — |
+| `GET /podcasts` | Ready podcast episodes, newest-first; each includes `artwork_url` | `limit`, `cursor` |
+| `GET /podcasts/latest` | Most recent ready episode (404 if none) | — |
+| `GET /podcasts/by-date/{YYYY-MM-DD}` | Episode for a date (400 malformed date, 404 not found) | — |
+| `GET /podcasts/{id}` | Single episode by integer id (404 if not found) | — |
+| `GET\|HEAD /podcasts/{id}/audio` | Stream MP3; supports `Range` (206); 404 if audio absent | — |
+| `GET\|HEAD /podcasts/{id}/script` | Episode script JSON; 404 if not generated | — |
 
 ### Writes
 
@@ -188,3 +196,35 @@ curl -sS -X POST "${H[@]}" "$BASE/articles/14522/save"
     "import json; from aggregator_api.app import app; \
      open('docs/openapi.json','w').write(json.dumps(app.openapi(), indent=2))"
   ```
+
+## Server-side implementation map
+
+JSON REST API sub-app (`packages/aggregator-api/`) mounted at `/api/v1` inside the web service (`app.mount("/api/v1", api_app)` in `aggregator_web/app.py`). Provides a JSON interface for mobile and TUI clients. All paginated list responses use the `PaginatedResponse[T]` envelope: `{ "items": [...], "next_cursor": str | null }`; `next_cursor` is an opaque base64 string — pass it verbatim as the `cursor` query param to fetch the next page; `null` means no further pages. **No authentication** — the API must remain behind the network perimeter (Tailscale / `127.0.0.1`) until the Cloudflare Access auth phase lands; the write endpoints are unauthenticated and would expose read/save/dismiss mutations to any caller on the network if publicly reachable. CORS is controlled by `API_CORS_ALLOW_ORIGINS` (default `*`, acceptable only behind the perimeter).
+
+**Read endpoints:**
+- `GET /api/v1/articles` — list articles; params: `view` (`all`|`unread`|`important`|`saved`|`today`|`uncategorized`), `category`, `source_id`, `unread_only`, `limit`, `cursor`; backed by `queries.list_articles()`
+- `GET /api/v1/articles/search` — full-text search; params: `q`, `category`, `source_id`, `limit`, `cursor`; backed by `queries.search_articles()`
+- `GET /api/v1/articles/{id}` — single article; backed by `queries.get_article()`
+- `GET /api/v1/threads` — list threads; params: `sort` (`importance`|`recent`), `show_dismissed`, `limit`, `cursor`; backed by `queries.list_threads()`
+- `GET /api/v1/threads/{id}` — single thread (does **not** stamp `last_viewed_at` — API reads are passive and must not clear the unread indicator); returns `ThreadResponse` including `last_viewed_at` (previous view timestamp or null) and typed `deltas: List[ThreadDelta]` (heterogeneous: fact deltas + merge deltas, `extra="allow"` keeps future keys); backed by `queries.get_thread()`
+- `GET /api/v1/threads/{id}/members` — thread article members; backed by `queries.get_thread_members()`
+- `GET /api/v1/brief/today` — today's generated brief; backed by `queries.get_latest_brief()`
+- `GET /api/v1/sources` — list all sources with sidebar activity signals; `SourceResponse` includes `has_new` (source has ≥1 unread ready article) and `has_priority` (has ≥1 unread ready article with `importance_score ≥ WEB_IMPORTANT_THRESHOLD`); backed by `queries.list_sources()`
+- `GET /api/v1/categories` — list all categories with sidebar activity signals; `CategoryResponse` includes `has_priority` (category has ≥1 unread ready article above the threshold) and `last_activity` (ISO-8601 timestamp of most-recent ready article in that category); backed by `queries.list_categories()`
+- `GET /api/v1/interest-profile` — current interest profile text; reads `InterestProfile` model directly
+- `GET /api/v1/healthz` — liveness check; returns `{ "version": "...", "db": "ok"|"error" }`
+- `GET /api/v1/podcasts` — list ready podcast episodes newest-first with keyset cursor pagination; params: `limit`, `cursor`; backed by `queries.list_podcast_episodes()`; each `PodcastEpisodeResponse` includes `artwork_url` (nullable URL of the lead-story header image used as episode artwork)
+- `GET /api/v1/podcasts/latest` — most recent ready podcast episode; 404 if none; backed by `queries.get_latest_podcast_episode()`; returns `PodcastEpisodeResponse` including `artwork_url`
+- `GET /api/v1/podcasts/by-date/{YYYY-MM-DD}` — episode for a specific date; 400 on malformed date; 404 if not found; backed by `queries.get_podcast_episode_by_date()`; returns `PodcastEpisodeResponse` including `artwork_url`
+- `GET /api/v1/podcasts/{id}` — single episode by integer id (canonical handle); 404 if not found; backed by `queries.get_podcast_episode()`; returns `PodcastEpisodeResponse` including `artwork_url`
+- `GET|HEAD /api/v1/podcasts/{id}/audio` — stream MP3 audio; supports `Range` requests (206); HEAD returns headers + `content-length` with no body; 404 if audio file absent
+- `GET|HEAD /api/v1/podcasts/{id}/script` — episode script JSON; 404 if not generated
+
+**Write endpoints (unauthenticated — perimeter-only until auth phase lands):**
+- `POST /api/v1/articles/{id}/read` — mark article read; backed by `queries.mark_read()`
+- `POST /api/v1/articles/{id}/unread` — mark article unread; backed by `queries.mark_unread()`
+- `POST /api/v1/articles/{id}/save` — save article; backed by `queries.save_article()`
+- `POST /api/v1/articles/{id}/unsave` — unsave article; backed by `queries.unsave_article()`
+- `POST /api/v1/threads/{id}/dismiss` — dismiss thread; backed by `management.set_thread_dismissed(db, id, True)`
+- `POST /api/v1/threads/{id}/restore` — restore dismissed thread; backed by `management.set_thread_dismissed(db, id, False)`
+- `POST /api/v1/threads/{id}/viewed` — record a human view; stamps `Thread.last_viewed_at = now(UTC)` via `management.mark_thread_viewed`; returns updated `ThreadResponse`; 404 if not found. **`GET /threads/{id}` stays passive** — only this explicit POST advances `last_viewed_at`.
