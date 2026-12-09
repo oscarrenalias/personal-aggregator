@@ -105,17 +105,10 @@ def test_rolled_back_merge_keeps_independent_provider_attempt(db_session, db_ses
         db_session.commit()
 
 
-@pytest.mark.parametrize(("content", "error", "outcome"), [
-    ('{"same_story": false}', None, "not_same_story"),
-    ('{"same_story": "false"}', None, "malformed_response"),
-    (None, RuntimeError("fixture timeout"), "transport_error"),
-])
-def test_fail_open_and_cache_record_distinct_passes(
-    db_session, merge_pair, monkeypatch, content, error, outcome,
-):
+def test_not_same_story_is_cached_and_skipped_on_next_pass(db_session, merge_pair, monkeypatch):
     keep, absorb, _, decisions = merge_pair
     settings = ClustererSettings(clusterer_merge_verdict_cache=True)
-    provider = Mock(return_value=response(content), side_effect=error)
+    provider = Mock(return_value=response('{"same_story": false}'))
     monkeypatch.setattr(worker.litellm, "completion", provider)
     check = worker._make_llm_merge_fn(settings)
 
@@ -131,9 +124,52 @@ def test_fail_open_and_cache_record_distinct_passes(
     assert provider.call_count == 2
     rows = decisions()
     assert [(row.method, row.outcome) for row in rows] == [
-        ("llm", outcome), ("cache", "skipped"), ("llm", outcome),
+        ("llm", "not_same_story"), ("cache", "skipped"), ("llm", "not_same_story"),
     ]
     assert len({row.pass_id for row in rows}) == 3
+
+
+@pytest.mark.parametrize(("content", "error", "outcome"), [
+    ('{"same_story": "false"}', None, "malformed_response"),
+    (None, RuntimeError("fixture timeout"), "transport_error"),
+])
+def test_failure_outcomes_are_not_cached_and_rechecked_next_pass(
+    db_session, merge_pair, monkeypatch, content, error, outcome,
+):
+    keep, absorb, _, decisions = merge_pair
+    settings = ClustererSettings(clusterer_merge_verdict_cache=True)
+    provider = Mock(return_value=response(content), side_effect=error)
+    monkeypatch.setattr(worker.litellm, "completion", provider)
+    check = worker._make_llm_merge_fn(settings)
+
+    for _ in range(2):
+        assert consolidate.run_merge_pass(db_session, settings, check) == 0
+        db_session.commit()
+    assert provider.call_count == 2
+    assert db_session.get(ThreadMergeVerdict, (keep, absorb)) is None
+    assert db_session.get(Thread, absorb) is not None
+    rows = decisions()
+    assert [(row.method, row.outcome) for row in rows] == [("llm", outcome), ("llm", outcome)]
+    assert len({row.pass_id for row in rows}) == 2
+
+
+@pytest.mark.parametrize("outcome", [
+    consolidate.MergeCheckResult.TRANSPORT_ERROR,
+    consolidate.MergeCheckResult.MALFORMED_RESPONSE,
+])
+def test_stubbed_failure_outcome_leaves_no_verdict(db_session, merge_pair, outcome):
+    keep, absorb, _, decisions = merge_pair
+    settings = ClustererSettings(clusterer_merge_verdict_cache=True)
+    check = Mock(return_value=outcome)
+
+    for _ in range(2):
+        assert consolidate.run_merge_pass(db_session, settings, check) == 0
+        db_session.commit()
+    assert check.call_count == 2
+    assert db_session.get(ThreadMergeVerdict, (keep, absorb)) is None
+    assert [(row.method, row.outcome) for row in decisions()] == [
+        ("llm", outcome.value), ("llm", outcome.value),
+    ]
 
 
 def test_title_merge_skips_provider(db_session, merge_pair):
