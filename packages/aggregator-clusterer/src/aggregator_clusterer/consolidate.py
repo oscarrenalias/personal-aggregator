@@ -301,6 +301,22 @@ def _upsert_merge_verdict(session: Session, keep: Thread, absorb: Thread) -> Non
     session.merge(verdict)
 
 
+def _lock_pair_for_merge(session: Session, keep_id: int, absorb_id: int) -> bool:
+    """Lock both threads in ID order right before merging; False if either is gone.
+
+    Candidate threads are read without row locks so that LLM calls and cache
+    lookups never block concurrent writers (e.g. web ``last_viewed_at`` stamps).
+    The lock is taken only immediately before ``merge_threads`` so a thread
+    deleted concurrently (e.g. by the janitor) is detected and the merge — and
+    its ``merged`` decision row — is skipped rather than recorded as a no-op.
+    """
+    session.flush()
+    for thread_id in sorted((keep_id, absorb_id)):
+        if session.get(Thread, thread_id, populate_existing=True, with_for_update=True) is None:
+            return False
+    return True
+
+
 def run_merge_pass(
     session: Session,
     settings: ClustererSettings,
@@ -380,11 +396,9 @@ def run_merge_pass(
             title_jac = _jaccard(t1_tokens, t2_tokens)
             if title_jac >= threshold:
                 lo, hi = (t1.id, t2.id) if t1.id < t2.id else (t2.id, t1.id)
-                # Re-read and lock qualifying rows in ID order so a concurrent
-                # deletion cannot turn a recorded merge into a no-op.
-                keep = session.get(Thread, lo, populate_existing=True, with_for_update=True)
-                absorb = session.get(Thread, hi, populate_existing=True, with_for_update=True)
-                if keep is None or absorb is None:
+                # Lock only at merge time so a concurrent deletion cannot turn a
+                # recorded merge into a no-op.
+                if not _lock_pair_for_merge(session, lo, hi):
                     continue
                 merge_threads(session, lo, hi)
                 session.add(ThreadMergeDecision(
@@ -427,8 +441,9 @@ def run_merge_pass(
         if keep_id in absorbed or absorb_id in absorbed:
             continue
 
-        keep = session.get(Thread, keep_id, populate_existing=True, with_for_update=True)
-        absorb = session.get(Thread, absorb_id, populate_existing=True, with_for_update=True)
+        # Plain read — no row lock is held across the cache lookup or LLM call.
+        keep = session.get(Thread, keep_id, populate_existing=True)
+        absorb = session.get(Thread, absorb_id, populate_existing=True)
         if keep is None or absorb is None:
             continue
 
@@ -476,6 +491,13 @@ def run_merge_pass(
             if isinstance(result, bool):
                 result = MergeCheckResult.SAME_STORY if result else MergeCheckResult.NOT_SAME_STORY
             if result is MergeCheckResult.SAME_STORY:
+                if not _lock_pair_for_merge(session, keep_id, absorb_id):
+                    logger.info(
+                        "skipping merge of %s into %s: a thread was deleted concurrently",
+                        absorb_id,
+                        keep_id,
+                    )
+                    continue
                 merge_threads(session, keep_id, absorb_id)
                 event.outcome = "merged"
                 absorbed.add(absorb_id)
@@ -483,8 +505,10 @@ def run_merge_pass(
                 logger.info("merged thread %s into %s", absorb_id, keep_id)
             else:
                 event.outcome = result.value
-                # Production failures were previously returned as False and cached.
-                if use_cache:
+                # Only a valid NOT_SAME_STORY verdict is cached. TRANSPORT_ERROR and
+                # MALFORMED_RESPONSE are recorded on the decision row but not cached,
+                # so the pair is re-checked on the next consolidation pass.
+                if use_cache and result is MergeCheckResult.NOT_SAME_STORY:
                     _upsert_merge_verdict(session, keep, absorb)
         event.decided_at = datetime.now(timezone.utc)
         session.add(event)
