@@ -483,8 +483,10 @@ def run_merge_pass(
                 logger.info("merged thread %s into %s", absorb_id, keep_id)
             else:
                 event.outcome = result.value
-                # Production failures were previously returned as False and cached.
-                if use_cache:
+                # Only a valid NOT_SAME_STORY verdict is cached. TRANSPORT_ERROR and
+                # MALFORMED_RESPONSE are recorded on the decision row but not cached,
+                # so the pair is re-checked on the next consolidation pass.
+                if use_cache and result is MergeCheckResult.NOT_SAME_STORY:
                     _upsert_merge_verdict(session, keep, absorb)
         event.decided_at = datetime.now(timezone.utc)
         session.add(event)
