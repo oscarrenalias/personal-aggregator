@@ -5,10 +5,11 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 
 from aggregator_clusterer import consolidate, worker
 from aggregator_clusterer.config import ClustererSettings
+from aggregator_clusterer.consolidate import MergeCheckResult
 from aggregator_common.llm_telemetry import LlmTelemetryLogger
 from aggregator_common.models import (
     ClustererObservationCoverage,
@@ -205,3 +206,48 @@ def test_idle_cycles_record_startup_outage_and_restart(db_session, db_session_fa
             ClustererObservationCoverage.ended_at.between(initial, clock)
         ))
         db_session.commit()
+
+
+def test_candidate_threads_not_locked_during_llm_call(db_session, db_engine, merge_pair):
+    """A concurrent last_viewed_at stamp must not block on an in-flight merge check."""
+    keep, absorb, _, decisions = merge_pair
+    viewed_at = datetime.now(UTC)
+    stamped: list[int] = []
+
+    def check(keep_thread, absorb_thread):
+        # Simulate GET /threads/{id} while the merge LLM call is in flight.
+        with db_engine.connect() as conn:
+            conn.execute(text("SET LOCAL lock_timeout = '1s'"))
+            for thread_id in (keep, absorb):
+                conn.execute(
+                    text("UPDATE threads SET last_viewed_at = :ts WHERE id = :id"),
+                    {"ts": viewed_at, "id": thread_id},
+                )
+                stamped.append(thread_id)
+            conn.commit()
+        return MergeCheckResult.NOT_SAME_STORY
+
+    settings = ClustererSettings(clusterer_merge_verdict_cache=True)
+    assert consolidate.run_merge_pass(db_session, settings, check) == 0
+    db_session.commit()
+    assert stamped == [keep, absorb]
+    assert db_session.get(Thread, keep, populate_existing=True).last_viewed_at == viewed_at
+    row, = decisions()
+    assert (row.method, row.outcome) == ("llm", "not_same_story")
+
+
+def test_concurrently_deleted_thread_is_not_recorded_as_merged(db_session, db_engine, merge_pair):
+    keep, absorb, _, decisions = merge_pair
+
+    def check(keep_thread, absorb_thread):
+        # Janitor purge (or any writer) removes the absorb thread mid-check.
+        with db_engine.connect() as conn:
+            conn.execute(text("SET LOCAL lock_timeout = '1s'"))
+            conn.execute(text("DELETE FROM threads WHERE id = :id"), {"id": absorb})
+            conn.commit()
+        return MergeCheckResult.SAME_STORY
+
+    assert consolidate.run_merge_pass(db_session, ClustererSettings(), check) == 0
+    db_session.commit()
+    assert db_session.get(Thread, keep, populate_existing=True) is not None
+    assert [row.outcome for row in decisions() if row.outcome == "merged"] == []
