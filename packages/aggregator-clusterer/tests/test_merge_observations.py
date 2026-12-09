@@ -281,9 +281,11 @@ def test_long_healthy_cycle_extends_coverage(db_session, db_session_factory, cov
         coverage_clock["now"] += timedelta(seconds=600)
 
     monkeypatch.setattr(worker, "run_aging_pass", slow_aging)
-    # cycle 0: 0 -> 600; cycle 1 starts at 660 -> ends 1260; cycle 2 starts 1320 -> 1920
+    # cycle 0: 0 -> 600; cycle 1 starts at 660 -> ends 1260; cycle 2 starts 1320 -> 1920.
+    # Each continuous interval starts where the previous one ended, so the
+    # chained rows cover 600 -> 1920 without a gap.
     assert _run_cycles(coverage_clock, db_session, db_session_factory, [0, 660, 1320]) == [
-        (600, 600), (600, 1260), (600, 1920),
+        (600, 600), (600, 1260), (1260, 1920),
     ]
 
 
