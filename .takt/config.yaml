@@ -1,7 +1,6 @@
 claude:
   allowed_tools_by_agent:
     developer:
-    - Agent
     - NotebookEdit
     - TaskCreate
     - TaskUpdate
@@ -12,7 +11,6 @@ claude:
     planner: []
     review: []
     tester:
-    - Agent
     - TaskCreate
     - TaskUpdate
     - TaskGet
@@ -31,6 +29,11 @@ claude:
   binary: claude
   flags:
   - --dangerously-skip-permissions
+  # Strip tool schemas workers never use (subagents, loop wakeups, agent
+  # listing, onboarding share, review reporting) to save prompt tokens.
+  # Agent is also removed from allowed_tools_by_agent above.
+  - --disallowedTools
+  - Agent,ScheduleWakeup,ListAgents,ShareOnboardingGuide,ReportFindings
   model_by_agent:
     developer: claude-sonnet-4-6
     documentation: claude-sonnet-4-6
