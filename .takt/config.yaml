@@ -67,6 +67,7 @@ common:
   - tester
   - documentation
   - review
+  - recovery
   - investigator
   - defect
   commit_bead_state: false
