@@ -41,3 +41,6 @@ podcast_script.json
 
 # takt
 .takt/runs/
+
+# takt
+.takt/traces/

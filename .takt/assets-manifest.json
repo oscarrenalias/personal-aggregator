@@ -1,7 +1,7 @@
 {
-  "takt_version": "0.1.70",
+  "takt_version": "0.1.76",
   "installed_at": "2026-06-09T16:52:22.004281+00:00",
-  "upgraded_at": "2026-11-08T21:23:00.861772+00:00",
+  "upgraded_at": "2026-12-10T12:45:26.016209+00:00",
   "assets": {
     "templates/agents/merge-conflict.md": {
       "sha256": "37b9d67c3e4d10fe2fac0f86cb7ab170c5dec2a0f018264052cc4aa891a99d0f",
@@ -169,7 +169,7 @@
       "user_owned": false
     },
     "templates/skills/core/base-orchestrator/SKILL.md": {
-      "sha256": "754ecb407317ff5ee013dd4b97c539ba1012300388929d1209bd11fd1ac1559d",
+      "sha256": "590a021ae52ad2fc34e0fedb23cabbbf1719707626e3b8dac61af619fb3c7493",
       "source": "bundled",
       "user_owned": false
     },
@@ -179,7 +179,7 @@
       "user_owned": false
     },
     "templates/skills/role/reviewer-signoff/SKILL.md": {
-      "sha256": "621f1bdb657d4e369deaaeb39f8a70fc2b6355525cb80295e848b73241b4ef76",
+      "sha256": "8ab53d0ae50c3f8f677f6d11098424b3fc3fd39c118ebc138c8f84c9909ad722",
       "source": "bundled",
       "user_owned": false
     },
@@ -254,7 +254,7 @@
       "user_owned": false
     },
     "templates/agents/defect.md": {
-      "sha256": "b51f409e3950deec250b3ea3f8d213995efad96767bb8217404485e770e8054b",
+      "sha256": "903ec3a6f5015e2238ca19f02296dbe396580f310e39140af75fdac02e7514ae",
       "source": "bundled",
       "user_owned": false
     },
@@ -282,6 +282,31 @@
       "sha256": "237e13a64769a41f960bb6a8cfc082fe4f00b312646c155065ca6b205aa42ca9",
       "source": "bundled",
       "user_owned": false
+    },
+    ".agents/skills/task/spec-management/spec.py.disabled": {
+      "sha256": "1d9bcfe9a842af66a7f1edb6fbed60e16e78fb9f32895a7ecc4256dc3769ab57",
+      "source": "user",
+      "user_owned": true
+    },
+    ".claude/skills/metrics-review/SKILL.md": {
+      "sha256": "77dfdcdd86163296c978a532264a8cdcd1a580503e00d37fa13dd7ba05c80179",
+      "source": "user",
+      "user_owned": true
+    },
+    ".claude/skills/prod-db/SKILL.md": {
+      "sha256": "ab9bcceeb59458849989ee433e7b280d37f048e56c75230f317780af8a86648d",
+      "source": "user",
+      "user_owned": true
+    },
+    ".claude/skills/prod-db/prod-db.sh": {
+      "sha256": "41cc219d87e7d7c2c321ee81de5abdb167c738b30251f51a23bf2567b6dac40f",
+      "source": "user",
+      "user_owned": true
+    },
+    ".claude/skills/skill-spec-management/spec.py.disabled": {
+      "sha256": "1d9bcfe9a842af66a7f1edb6fbed60e16e78fb9f32895a7ecc4256dc3769ab57",
+      "source": "user",
+      "user_owned": true
     }
   }
 }
