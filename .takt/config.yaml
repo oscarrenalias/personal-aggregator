@@ -34,6 +34,15 @@ claude:
   # Agent is also removed from allowed_tools_by_agent above.
   - --disallowedTools
   - Agent,ScheduleWakeup,ListAgents,ShareOnboardingGuide,ReportFindings
+  # Do not load the operator's user-level ~/.claude settings (personal skills
+  # and agents leaked ~3k tokens/turn). Auth (keychain/OAuth) and trace
+  # capture (~/.claude/projects) are unaffected. Project .claude/skills and
+  # CLAUDE.md still load.
+  - --setting-sources
+  - project,local
+  # Disable auto-memory (system-prompt '# Memory' section + MEMORY.md index).
+  - --settings
+  - '{"autoMemoryEnabled":false}'
   model_by_agent:
     developer: claude-sonnet-5-5
     documentation: claude-sonnet-5-5
