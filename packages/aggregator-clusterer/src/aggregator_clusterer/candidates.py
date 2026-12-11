@@ -65,6 +65,20 @@ def get_candidates(
     article: Article,
     settings: ClustererSettings,
 ) -> list[CandidateMatch]:
+    return get_candidate_pool(session, article, settings)[1]
+
+
+def get_candidate_pool(
+    session: Session,
+    article: Article,
+    settings: ClustererSettings,
+) -> tuple[list[CandidateMatch], list[CandidateMatch]]:
+    """Return ``(pool, selected)`` from a single retrieval.
+
+    ``pool`` is every scored candidate sorted by composite_score descending
+    (before guaranteed-title reordering and the max-candidates cap);
+    ``selected`` is the capped list handed to the classifier.
+    """
     now = datetime.now(tz=timezone.utc)
 
     # Choose time window based on article age
@@ -87,7 +101,7 @@ def get_candidates(
     )
 
     if not threads:
-        return []
+        return [], []
 
     thread_ids = [t.id for t in threads]
 
@@ -191,4 +205,4 @@ def get_candidates(
     guaranteed = [c for c in candidates if c.signals["title_jaccard"] >= threshold]
     others = [c for c in candidates if c.signals["title_jaccard"] < threshold]
     remaining = max(0, cap - len(guaranteed))
-    return guaranteed + others[:remaining]
+    return list(candidates), guaranteed + others[:remaining]
