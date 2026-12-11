@@ -5,7 +5,7 @@ description: Log every clusterer grouping decision with its candidate pool and a
 dependencies: null
 priority: high
 complexity: null
-status: planned
+status: done
 tags:
 - clusterer
 - metrics
