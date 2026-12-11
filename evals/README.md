@@ -281,6 +281,7 @@ make eval-classify-smoke      # offline smoke run (stub provider + fixtures)
 - `eval-classify-sheet` takes `LIMIT=` and `SEED=`; `eval-classify-import` reads `CLASSIFY_SHEET` (default `evals/results/classify-label-sheet.xlsx`). The sheet lists decisions with no label, plus decisions that only have a silver label so that a human can confirm them.
 - `eval-classify` accepts `REPEAT=`, `NOCACHE=1`, `MAXCONCURRENCY=`, `LIMIT=`, `SEED=`, `INCLUDE_SILVER=1`, `ONLY_STRATA="<s> ..."` and `EXCLUDE_STRATA="<s> ..."`. `CLASSIFY_DATASET` defaults to the newest file in `datasets/`; `CLASSIFY_LABELS` defaults to `labels/classify-labels.csv`.
 - Use `make eval-view` to browse per-decision outputs in the promptfoo UI.
+- `eval-classify-smoke` renders the 8 synthetic decisions (with `--include-silver`) and runs v1/v2/v3 against the stub provider, which always attaches to the first presented thread. Expected per-prompt counts: 3 correct (101, 106, 107), 1 wrong_thread (105), 4 false_attach (102, 103, 104, 108), 0 wrong_split, 0 parse_error; `gold_not_presented` = 3 (102, 103, 108); accuracy 37.5% per prompt. An all-correct smoke report means the assertion is not reading gold/presented_ids.
 
 ### Label format
 

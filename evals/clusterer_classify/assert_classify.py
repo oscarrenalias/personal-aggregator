@@ -84,10 +84,16 @@ def classify_outcome(
 def get_assert(output: str, context: dict) -> dict:
     """promptfoo GradingResult assertion; never raises."""
     try:
-        vars_ = (context or {}).get("vars", {}) or {}
-        outcome, thread_id, gnp = classify_outcome(
-            output, vars_.get("gold"), vars_.get("presented_ids")
+        ctx = context or {}
+        vars_ = ctx.get("vars", {}) or {}
+        # promptfoo passes the test case as context["test"]; render_tests.py puts
+        # gold/presented_ids in its metadata, not in vars. Fall back to vars.
+        meta = (ctx.get("test") or {}).get("metadata") or {}
+        gold = meta["gold"] if "gold" in meta else vars_.get("gold")
+        presented = (
+            meta["presented_ids"] if "presented_ids" in meta else vars_.get("presented_ids")
         )
+        outcome, thread_id, gnp = classify_outcome(output, gold, presented)
     except Exception as exc:  # malformed vars must not crash the eval
         outcome, thread_id, gnp = "parse_error", None, False
         reason = f"assertion error: {exc}"

@@ -58,17 +58,34 @@ def _named(result: dict) -> dict:
     return g.get("namedScores") or g.get("named_scores") or {}
 
 
+def _assert_meta(result: dict, key: str) -> Any:
+    """Look up an assertion metadata key.
+
+    promptfoo leaves gradingResult.metadata empty; the assertion's metadata is
+    under gradingResult.componentResults[*].metadata.
+    """
+    g = _grading(result)
+    top = g.get("metadata") or {}
+    if key in top:
+        return top[key]
+    for comp in g.get("componentResults") or []:
+        m = (comp or {}).get("metadata") or {}
+        if key in m:
+            return m[key]
+    return None
+
+
 def _outcome(result: dict) -> str:
     """Outcome class for a result; falls back to named scores."""
     named = _named(result)
     for cls in ("correct",) + BAD_CLASSES:
         if int(named.get(cls, 0) or 0):
             return cls
-    return (_grading(result).get("metadata") or {}).get("outcome", "parse_error")
+    return _assert_meta(result, "outcome") or "parse_error"
 
 
 def _effective(result: dict) -> Optional[str]:
-    eff = (_grading(result).get("metadata") or {}).get("effective_outcome")
+    eff = _assert_meta(result, "effective_outcome")
     return None if eff is None else str(eff)
 
 
@@ -125,9 +142,7 @@ def aggregate(
             a["correct"] += 1
         else:
             a[outcome] += 1
-        if int(_named(r).get("gold_not_presented", 0) or 0) or (
-            _grading(r).get("metadata") or {}
-        ).get("gold_not_presented"):
+        if int(_named(r).get("gold_not_presented", 0) or 0) or _assert_meta(r, "gold_not_presented"):
             a["gnp"] += 1
         prod = _prod_outcome(meta)
         if prod is not None:

@@ -88,3 +88,20 @@ def test_presented_ids_as_string_and_list_gold():
 def test_labels_other_than_new_thread(label):
     r = _run(_out(label, 5), "new", [5])
     assert _outcome(r) == ("false_attach" if label == "same_thread_new_fact" else "correct")
+
+
+def test_promptfoo_context_shape_reads_test_metadata():
+    """promptfoo passes gold/presented_ids via context['test']['metadata'], not vars."""
+    from clusterer_classify import render_tests as rt
+
+    dataset = {101: {"classifier_input": "x", "presented_ids": [11, 12, 13],
+                     "strata": [], "created_thread": False, "result_thread_id": 11}}
+    labels = {101: {"gold": "11", "labeled_by": "human"}}
+    cases, _ = rt.build_test_cases(dataset, labels)
+    case = cases[0]
+    assert "gold" not in case["vars"]
+    context = {"vars": dict(case["vars"]), "test": case, "prompt": "p"}
+    res = ac.get_assert(_out("same_thread_new_fact", 11), context)
+    assert res["metadata"]["outcome"] == "correct"
+    assert res["metadata"]["effective_outcome"] == 11
+    assert res["reason"].startswith("outcome=correct effective=11")

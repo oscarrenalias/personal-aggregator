@@ -109,3 +109,16 @@ def test_silver_warning():
 def test_dedup_by_decision_and_repeat():
     rows, _, _ = report.aggregate([_res(1), _res(1), _res(1, repeat=1)])
     assert rows[0]["n"] == 2
+
+
+def test_real_promptfoo_record_shape():
+    """gradingResult.metadata is empty in promptfoo output; the assertion metadata
+    lives under componentResults[*].metadata."""
+    import json
+
+    rec = json.loads((Path(__file__).parent / "fixtures" / "promptfoo_classify_record.json").read_text())
+    assert not rec["gradingResult"].get("metadata")
+    assert report._effective(rec) == "11"
+    assert report._outcome(rec) == "correct"
+    rows, _, _ = report.aggregate([rec])
+    assert rows[0]["prod_agree"] == 1.0
