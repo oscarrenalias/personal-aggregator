@@ -11,10 +11,50 @@ PATHS = ("blocked", "dedup", "llm", "llm_error")
 RANK_BUCKETS = ("1", "2", "3", "4", "5", ">5")
 LOW_CONFIDENCE = 0.6
 DEFAULT_NEAR_MISS_SCORE = 0.35
+ATTRIBUTION_CLASSES = ("classifier_split", "cap_cut", "retrieval_miss", "dedup_or_blocked", "unattributed")
+MERGE_METHODS = ("llm", "title")
 
 
 def _rate(numerator: int, denominator: int) -> float | None:
     return numerator / denominator if denominator else None
+
+
+def read_miss_attribution(session: Session, start: datetime, end: datetime) -> dict[str, dict[str, int]]:
+    """Attribute each committed merge in ``[start, end)`` to the decision that founded the absorbed thread."""
+    rows = session.execute(
+        text("""
+            SELECT m.method AS method,
+                   CASE
+                       WHEN f.id IS NULL THEN 'unattributed'
+                       WHEN f.path <> 'llm' THEN 'dedup_or_blocked'
+                       WHEN EXISTS (
+                           SELECT 1 FROM jsonb_array_elements(COALESCE(f.candidates, '[]'::jsonb)) AS c
+                           WHERE (c->>'thread_id')::bigint = m.keep_id AND (c->>'presented')::boolean
+                       ) THEN 'classifier_split'
+                       WHEN EXISTS (
+                           SELECT 1 FROM jsonb_array_elements(COALESCE(f.candidates, '[]'::jsonb)) AS c
+                           WHERE (c->>'thread_id')::bigint = m.keep_id
+                       ) THEN 'cap_cut'
+                       ELSE 'retrieval_miss'
+                   END AS klass,
+                   count(*) AS total
+            FROM thread_merge_decisions m
+            LEFT JOIN LATERAL (
+                SELECT d.id, d.path, d.candidates
+                FROM article_cluster_decisions d
+                WHERE d.result_thread_id = m.absorb_id AND d.created_thread
+                ORDER BY d.decided_at, d.id
+                LIMIT 1
+            ) f ON true
+            WHERE m.outcome = 'merged' AND m.decided_at >= :start AND m.decided_at < :end
+            GROUP BY 1, 2
+        """),
+        {"start": start, "end": end},
+    ).all()
+    result = {method: dict.fromkeys(ATTRIBUTION_CLASSES, 0) for method in MERGE_METHODS}
+    for row in rows:
+        result.setdefault(row.method, dict.fromkeys(ATTRIBUTION_CLASSES, 0))[row.klass] = row.total
+    return result
 
 
 def read_grouping_metrics(
@@ -157,4 +197,5 @@ def read_grouping_metrics(
             "low_confidence_new_thread": confidence.low_new,
         },
         "near_misses": {"near_miss_score": near_miss_score, "count": near_misses},
+        "miss_attribution": read_miss_attribution(session, start, end),
     }
