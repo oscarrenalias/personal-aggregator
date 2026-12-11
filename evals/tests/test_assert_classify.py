@@ -28,7 +28,7 @@ def test_correct_new():
 
 
 def test_correct_attach_in_gold_set():
-    r = _run(_out("same_story", 43), "42;43", [42, 43])
+    r = _run(_out("same_thread_new_fact", 43), "42;43", [42, 43])
     assert r["pass"] and _outcome(r) == "correct"
     assert r["metadata"]["effective_outcome"] == 43
 
@@ -40,13 +40,13 @@ def test_wrong_split_requirement_scenario():
 
 
 def test_false_attach():
-    r = _run(_out("same_story", 7), "new", [7])
+    r = _run(_out("same_thread_new_fact", 7), "new", [7])
     assert not r["pass"] and _outcome(r) == "false_attach"
     assert r["metadata"]["effective_outcome"] == 7
 
 
 def test_wrong_thread():
-    r = _run(_out("same_story", 7), "42", [42, 7])
+    r = _run(_out("same_thread_new_fact", 7), "42", [42, 7])
     assert not r["pass"] and _outcome(r) == "wrong_thread"
 
 
@@ -56,7 +56,7 @@ def test_parse_error_invalid_json():
 
 
 def test_parse_error_non_integer_thread_id():
-    r = _run(_out("same_story", "abc"), "42", [42])
+    r = _run(_out("same_thread_new_fact", "abc"), "42", [42])
     assert not r["pass"] and _outcome(r) == "parse_error"
 
 
@@ -74,17 +74,17 @@ def test_gold_not_presented_correct_new():
 
 
 def test_gold_not_presented_false_attach():
-    r = _run(_out("same_story", 1), "99", [1, 2])
+    r = _run(_out("same_thread_new_fact", 1), "99", [1, 2])
     assert not r["pass"] and _outcome(r) == "false_attach"
     assert r["metadata"]["gold_not_presented"] is True
 
 
 def test_presented_ids_as_string_and_list_gold():
-    r = _run(_out("same_story", 42), [42], "[42, 7]")
+    r = _run(_out("same_thread_new_fact", 42), [42], "[42, 7]")
     assert r["pass"]
 
 
-@pytest.mark.parametrize("label", ["same_story", "related_new_thread"])
+@pytest.mark.parametrize("label", ["same_thread_new_fact", "related_new_thread"])
 def test_labels_other_than_new_thread(label):
     r = _run(_out(label, 5), "new", [5])
-    assert _outcome(r) == ("false_attach" if label == "same_story" else "correct")
+    assert _outcome(r) == ("false_attach" if label == "same_thread_new_fact" else "correct")
