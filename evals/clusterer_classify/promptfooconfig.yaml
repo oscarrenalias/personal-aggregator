@@ -1,0 +1,49 @@
+description: "clusterer.classify prompt vs model accuracy comparison"
+
+# PROMPTFOO_PYTHON must be a single executable path (promptfoo uses execFile()).
+# The wrapper evals/promptfoo-python.sh runs `uv run --all-packages ... python` so
+# aggregator_clusterer is importable. The Makefile sets it automatically; to run
+# promptfoo directly, from the repo root:
+#
+#   export PROMPTFOO_PYTHON="./evals/promptfoo-python.sh"
+env:
+  PROMPTFOO_PYTHON: "./evals/promptfoo-python.sh"
+
+providers:
+  # luna-none mirrors production classify (temperature 0 = CLUSTERER_LLM_TEMPERATURE default).
+  - id: "file://../shared/litellm_provider.py"
+    label: luna-none
+    config:
+      model: gpt-6-luna
+      params:
+        reasoning_effort: none
+        max_completion_tokens: 512
+        temperature: 0.0
+        timeout: 60
+
+  - id: "file://../shared/litellm_provider.py"
+    label: terra-none
+    config:
+      model: gpt-6.1-terra
+      params:
+        reasoning_effort: none
+        max_completion_tokens: 512
+        temperature: 0.0
+        timeout: 60
+
+prompts:
+  - id: "file://prompts.py:classify_v1"
+    label: v1
+  - id: "file://prompts.py:classify_v2"
+    label: v2
+  - id: "file://prompts.py:classify_v3"
+    label: v3
+
+# Test cases are rendered by render_tests.py before this config runs
+# (the Makefile handles this via: make eval-classify).
+tests: "../results/classify-test-cases.yaml"
+
+defaultTest:
+  assert:
+    - type: python
+      value: "file://assert_classify.py:get_assert"

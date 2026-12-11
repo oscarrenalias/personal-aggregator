@@ -1,0 +1,175 @@
+"""
+Export output -> frozen, stratified JSONL dataset for clusterer classify evals.
+
+Usage:
+    python build_dataset.py --out <file> [--per-stratum N=60] [--seed S=0] < export.jsonl
+
+Reads export.sql output (one JSON object per line) from stdin and writes a
+dataset keyed by ``decision_id``. Each record carries the export fields plus
+``presented_ids``, ``article_title`` / ``article_summary`` (parsed from the
+``## Article`` block of ``classifier_input``) and ``strata``.
+
+Strata: merge_split (all), near_miss / low_confidence / attach (up to N each),
+random (N uniform). A decision may carry several strata. Sampling is
+deterministic for a given seed and input. Refuses to overwrite an existing file.
+"""
+
+import argparse
+import json
+import random
+import sys
+from pathlib import Path
+
+NEAR_MISS_THRESHOLD = 0.35
+LOW_CONFIDENCE_THRESHOLD = 0.6
+STRATUM_ORDER = ["merge_split", "near_miss", "low_confidence", "attach", "random"]
+
+
+def _placeholder_to_none(text: str | None, placeholder: str) -> str | None:
+    if text is None:
+        return None
+    text = text.strip()
+    if not text or text == placeholder:
+        return None
+    return text
+
+
+def parse_article(classifier_input: str | None) -> tuple[str | None, str | None]:
+    """Return (title, summary) parsed from the ``## Article`` block."""
+    if not isinstance(classifier_input, str):
+        return None, None
+    lines = classifier_input.split("\n")
+    in_article = False
+    title: str | None = None
+    summary_lines: list[str] | None = None
+    for line in lines:
+        if not in_article:
+            if line.strip() == "## Article":
+                in_article = True
+            continue
+        if summary_lines is not None:
+            if line.startswith("Topics: "):
+                break
+            summary_lines.append(line)
+            continue
+        if line.startswith("Title: ") and title is None:
+            title = line[len("Title: "):]
+        elif line.startswith("Summary: "):
+            summary_lines = [line[len("Summary: "):]]
+        elif line.startswith("## "):
+            break
+    summary = "\n".join(summary_lines) if summary_lines is not None else None
+    return (
+        _placeholder_to_none(title, "(no title)"),
+        _placeholder_to_none(summary, "(no summary)"),
+    )
+
+
+def presented_ids(record: dict) -> list[int]:
+    cands = record.get("candidates") or []
+    return [c["thread_id"] for c in cands if c.get("presented")]
+
+
+def _max_presented_score(record: dict) -> float | None:
+    scores = [
+        c.get("composite_score")
+        for c in (record.get("candidates") or [])
+        if c.get("presented") and c.get("composite_score") is not None
+    ]
+    return max(scores) if scores else None
+
+
+def _eligible(record: dict) -> dict[str, bool]:
+    created = bool(record.get("created_thread"))
+    top = _max_presented_score(record)
+    conf = record.get("confidence")
+    return {
+        "merge_split": record.get("absorbed_into") is not None,
+        "near_miss": created and top is not None and top >= NEAR_MISS_THRESHOLD,
+        "low_confidence": conf is not None and conf < LOW_CONFIDENCE_THRESHOLD,
+        "attach": not created,
+        "random": True,
+    }
+
+
+def build_records(rows: list[dict], per_stratum: int, seed: int) -> list[dict]:
+    """Assign strata and sample. Returns records sorted by decision_id."""
+    by_id: dict[int, dict] = {}
+    for row in rows:
+        by_id[row["id"]] = row  # last occurrence wins
+    ordered = [by_id[k] for k in sorted(by_id)]
+
+    eligible = {s: [] for s in STRATUM_ORDER}
+    for row in ordered:
+        for stratum, ok in _eligible(row).items():
+            if ok:
+                eligible[stratum].append(row["id"])
+
+    tags: dict[int, list[str]] = {}
+    for stratum in STRATUM_ORDER:
+        ids = eligible[stratum]
+        if stratum == "merge_split" or len(ids) <= per_stratum:
+            chosen = ids
+        else:
+            rng = random.Random(f"{seed}:{stratum}")
+            chosen = rng.sample(ids, per_stratum)
+        for did in chosen:
+            tags.setdefault(did, []).append(stratum)
+
+    out = []
+    for did in sorted(tags):
+        row = by_id[did]
+        title, summary = parse_article(row.get("classifier_input"))
+        record = dict(row)
+        record["decision_id"] = did
+        record["presented_ids"] = presented_ids(row)
+        record["article_title"] = title
+        record["article_summary"] = summary
+        record["strata"] = tags[did]
+        out.append(record)
+    return out
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Build a frozen stratified dataset from classify export.sql output."
+    )
+    parser.add_argument("--out", required=True, help="Output JSONL file path")
+    parser.add_argument("--per-stratum", type=int, default=60)
+    parser.add_argument("--seed", type=int, default=0)
+    args = parser.parse_args(argv)
+
+    out_path = Path(args.out)
+    if out_path.exists():
+        print(
+            f"error: output file already exists: {out_path}\n"
+            "Datasets are immutable; choose a new filename.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    rows = []
+    for lineno, raw in enumerate(sys.stdin.read().splitlines(), start=1):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            row = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            print(f"error: line {lineno}: invalid JSON: {exc}", file=sys.stderr)
+            sys.exit(1)
+        if not isinstance(row, dict) or not isinstance(row.get("id"), int):
+            print(f"error: line {lineno}: record must be an object with integer id", file=sys.stderr)
+            sys.exit(1)
+        rows.append(row)
+
+    records = build_records(rows, args.per_stratum, args.seed)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "x", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n")
+    print(f"wrote {out_path} ({len(records)} records from {len(rows)} decisions)")
+
+
+if __name__ == "__main__":
+    main()
