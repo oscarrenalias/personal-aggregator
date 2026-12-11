@@ -353,7 +353,8 @@ sudo docker compose -f docker-compose.prod.yml pull
 sudo docker compose -f docker-compose.prod.yml up -d
 ```
 
-(`sudo ./install.sh update` does exactly this.) This pulls the latest `:latest` images and
+(`sudo ./install.sh update` does this, then runs `docker system prune -f` to remove the
+previous release's images — about 2 GB per release; volumes are never pruned.) This pulls the latest `:latest` images and
 restarts, but does **not** refresh the compose file or the `aggregator` wrapper — so it
 won't pick up deploy-file changes. The release notes call out when a release changes those.
 

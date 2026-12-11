@@ -67,7 +67,7 @@ Use `--check` for a dry-run preview: `sudo ./install.sh --check install`.
 sudo ./install.sh update
 ```
 
-Pulls the latest images and restarts the stack. Run from the directory containing the release assets so the latest `docker-compose.prod.yml` is picked up.
+Pulls the latest images, restarts the stack, then runs `docker system prune -f` to reclaim the superseded images (≈2 GB per release; volumes are never pruned; a prune failure is logged and ignored). `install` does the same at the end. Run from the directory containing the release assets so the latest `docker-compose.prod.yml` is picked up.
 
 **Rollback:**
 

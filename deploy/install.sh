@@ -134,6 +134,7 @@ do_update() {
         fi
         plan "docker compose -f docker-compose.prod.yml pull"
         plan "docker compose -f docker-compose.prod.yml up -d"
+        plan "docker system prune -f (remove superseded images; volumes untouched)"
         exit 0
     fi
 
@@ -156,7 +157,22 @@ do_update() {
     (cd "${INSTALL_DIR}" && docker compose -f docker-compose.prod.yml pull)
     log "Starting/refreshing the stack (docker compose up -d)..."
     (cd "${INSTALL_DIR}" && docker compose -f docker-compose.prod.yml up -d)
+    prune_docker
     log "Update complete."
+}
+
+# ── Image cleanup ────────────────────────────────────────────────────────────
+
+# Reclaim space from superseded images. With APP_VERSION=latest every pull
+# re-points :latest and leaves the previous release's images dangling (~2 GB per
+# release on the Pi); `docker system prune` removes them, along with stopped
+# containers, unused networks and build cache. `image prune -a` does not help here
+# (it targets unused *tagged* images). Never add --volumes: it would delete
+# postgres_data / podcasts_data if the stack were down. Runs after `up -d` so the
+# new images are in use, and never fails the install/update.
+prune_docker() {
+    log "Pruning unused Docker data (docker system prune -f)..."
+    docker system prune -f || err "docker system prune failed (ignored); run 'sudo docker system prune -f' manually."
 }
 
 # ── install subcommand ───────────────────────────────────────────────────────
@@ -196,6 +212,7 @@ do_install() {
         plan "systemctl daemon-reload"
         plan "systemctl enable ${SERVICE_NAME}"
         plan "systemctl start ${SERVICE_NAME}"
+        plan "docker system prune -f (remove superseded images; volumes untouched)"
         exit 0
     fi
 
@@ -260,6 +277,8 @@ do_install() {
 
     log "Marking ${SERVICE_NAME}.service active..."
     systemctl start "${SERVICE_NAME}" || true
+
+    prune_docker
 
     log ""
     log "Installation complete."
