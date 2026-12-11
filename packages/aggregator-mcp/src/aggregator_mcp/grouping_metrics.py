@@ -170,6 +170,44 @@ def read_suspected_unrepaired_splits(
     return {"count": count, "examples": examples if include_examples else []}
 
 
+def read_per_source(session: Session, start: datetime, end: datetime) -> list[dict]:
+    """Per-source decision count, threads created, attach rate and single-member created threads.
+
+    Attach rate covers ``dedup``/``llm`` decisions only (null when there are none). Single-member threads are
+    threads created in the window whose membership count is exactly one at report time.
+    """
+    rows = session.execute(
+        text("""
+            SELECT d.source_id, s.name AS source_name,
+                   count(*) AS decisions,
+                   count(*) FILTER (WHERE d.created_thread) AS created,
+                   count(*) FILTER (WHERE d.path IN ('dedup', 'llm')) AS scored,
+                   count(*) FILTER (WHERE d.path IN ('dedup', 'llm') AND NOT d.created_thread) AS attached,
+                   count(DISTINCT d.result_thread_id) FILTER (
+                       WHERE d.created_thread AND d.result_thread_id IS NOT NULL
+                         AND (SELECT count(*) FROM thread_memberships m WHERE m.thread_id = d.result_thread_id) = 1
+                   ) AS single_member
+            FROM article_cluster_decisions d
+            LEFT JOIN sources s ON s.id = d.source_id
+            WHERE d.decided_at >= :start AND d.decided_at < :end
+            GROUP BY d.source_id, s.name
+            ORDER BY count(*) DESC, d.source_id
+        """),
+        {"start": start, "end": end},
+    ).all()
+    return [
+        {
+            "source_id": r.source_id,
+            "source": r.source_name,
+            "decisions": r.decisions,
+            "threads_created": r.created,
+            "attach_rate": _rate(r.attached, r.scored),
+            "single_member_created_threads": r.single_member,
+        }
+        for r in rows
+    ]
+
+
 def read_grouping_metrics(
     session: Session,
     start: datetime,
@@ -312,5 +350,6 @@ def read_grouping_metrics(
         },
         "near_misses": {"near_miss_score": near_miss_score, "count": near_misses},
         "miss_attribution": read_miss_attribution(session, start, end),
+        "per_source": read_per_source(session, start, end),
         "suspected_unrepaired_splits": read_suspected_unrepaired_splits(session, start, end, include_examples),
     }
