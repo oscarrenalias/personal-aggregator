@@ -200,8 +200,8 @@ Only use a thread_id from the presented candidate list — do not invent thread 
 """.format(label_values=_LABEL_VALUES)
 
 
-def _build_system_prompt(variant: str) -> str:
-    """Return the system prompt for the given variant."""
+def build_classify_system_prompt(variant: str) -> str:
+    """Return the classify system prompt for the given variant (v1/v2/v3)."""
     if variant == "v2":
         return _SYSTEM_PROMPT_V2
     if variant == "v3":
@@ -209,6 +209,9 @@ def _build_system_prompt(variant: str) -> str:
     if variant == "v1":
         return _SYSTEM_PROMPT
     raise ValueError(f"unknown classify prompt variant {variant!r}")
+
+
+_build_system_prompt = build_classify_system_prompt
 
 _MAX_SUMMARY_CHARS = 400
 _MAX_FACTS_CHARS = 300

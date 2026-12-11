@@ -9,6 +9,7 @@ from aggregator_clusterer.candidates import (
     composite_from_signals,
     get_candidate_pool,
     get_candidates,
+    select_candidates,
 )
 from aggregator_clusterer.config import ClustererSettings
 from aggregator_clusterer.dedup import check_duplicate
@@ -363,3 +364,38 @@ class TestCompositeFromSignals:
         for c in pool:
             tp = max(0.0, 1.0 - c.signals["time_delta_hours"] / window_hours)
             assert composite_from_signals(c.signals, tp) == c.composite_score
+
+
+class TestSelectCandidates:
+    def test_matches_selected_from_get_candidate_pool(self, db_session):
+        src = make_source(db_session, url="https://cand-sel.test/feed.xml")
+        article = make_article(
+            db_session, source_id=src.id, dedup_key="k1",
+            topics=["ai", "chips"], entities=["Nvidia", "TSMC"],
+            raw_payload={"link": "https://cand-sel.test/a/1"},
+        )
+        article.clean_title = "Nvidia unveils new chip"
+        db_session.commit()
+        # Guaranteed title match, but no entity/topic overlap -> low composite
+        make_thread(db_session, title="Nvidia unveils new chip")
+        for i in range(4):
+            make_thread(db_session, title=f"Unrelated gardening story {i}")
+        settings = ClustererSettings(clusterer_max_candidate_threads=3)
+
+        pool, selected = get_candidate_pool(db_session, article, settings)
+        threshold = settings.clusterer_title_jaccard_threshold
+        guaranteed = [c for c in pool if c.signals["title_jaccard"] >= threshold]
+        assert guaranteed
+        assert len(selected) == 3
+        assert select_candidates(pool, threshold, 3) == selected
+        assert selected[: len(guaranteed)] == guaranteed
+
+    def test_guaranteed_not_cut_by_cap(self):
+        from aggregator_clusterer.candidates import CandidateMatch
+
+        def cm(tid, comp, tj):
+            return CandidateMatch(thread_id=tid, composite_score=comp, signals={"title_jaccard": tj})
+
+        pool = [cm(1, 0.9, 0.1), cm(2, 0.5, 0.1), cm(3, 0.1, 0.95)]
+        assert [c.thread_id for c in select_candidates(pool, 0.8, 2)] == [3, 1]
+        assert [c.thread_id for c in select_candidates(pool, 0.8, 0)] == [3]
