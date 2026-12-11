@@ -14,6 +14,7 @@ from aggregator_clusterer.classification import (
     _SYSTEM_PROMPT_V3,
     _TITLE_LIMIT,
     _build_system_prompt,
+    build_classify_system_prompt,
     _attempt,
     _truncate_title,
     classify_article,
