@@ -3,7 +3,13 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from aggregator_clusterer.candidates import _entity_set, _to_set, get_candidates
+from aggregator_clusterer.candidates import (
+    _entity_set,
+    _to_set,
+    composite_from_signals,
+    get_candidate_pool,
+    get_candidates,
+)
 from aggregator_clusterer.config import ClustererSettings
 from aggregator_clusterer.dedup import check_duplicate
 from aggregator_common.models import ClassificationLabel, ThreadMembership
@@ -339,3 +345,21 @@ class TestEntitySetNormalization:
         assert match is not None
         # Only "apple" entity should count; Jaccard({apple}, {apple}) = 1.0
         assert abs(match.signals["entity_overlap"] - 1.0) < 1e-9
+
+
+class TestCompositeFromSignals:
+    def test_reproduces_pool_composite_score(self, db_session):
+        src = make_source(db_session, url="https://cand-comp.test/feed.xml")
+        article = make_article(
+            db_session, source_id=src.id, dedup_key="k1",
+            topics=["ai", "chips"], entities=["Nvidia", "TSMC"],
+            raw_payload={"link": "https://cand-comp.test/a/1"},
+        )
+        for i in range(3):
+            make_thread(db_session, title=f"Nvidia chips thread number {i}")
+        pool, _ = get_candidate_pool(db_session, article, _SETTINGS)
+        assert pool
+        window_hours = float(_SETTINGS.clusterer_candidate_window_hours_fast)
+        for c in pool:
+            tp = max(0.0, 1.0 - c.signals["time_delta_hours"] / window_hours)
+            assert composite_from_signals(c.signals, tp) == c.composite_score
