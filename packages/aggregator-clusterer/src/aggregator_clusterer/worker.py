@@ -480,10 +480,6 @@ def _record_dedup_decision(session: Session, art: Article, thread_id: int, label
             label=getattr(label, "value", label),
             result_thread_id=thread_id,
             created_thread=False,
-            candidates=None,
-            classifier_input=None,
-            pool_size=None,
-            presented_count=None,
         )
     except Exception:
         logger.error("Failed to build dedup decision row for article %s; skipping row", art.id, exc_info=True)
