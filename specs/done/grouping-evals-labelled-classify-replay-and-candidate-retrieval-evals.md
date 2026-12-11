@@ -5,7 +5,7 @@ description: Labelled offline evals for the clusterer classify decision (promptf
 dependencies: null
 priority: high
 complexity: null
-status: planned
+status: done
 tags:
 - clusterer
 - evals
