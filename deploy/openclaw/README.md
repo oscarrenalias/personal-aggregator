@@ -28,7 +28,7 @@ in the Control UI, with no scheduler or messaging tool calls.
 }
 ```
 
-Check that `bounds.day` matches the requested local date and
+Read `grouping_metrics` first (see below), then check that `bounds.day` matches the requested local date and
 `bounds.baseline` covers the preceding seven local dates. Check the merge
 coverage and telemetry availability for both windows before interpreting the
 numbers.
@@ -63,21 +63,64 @@ numbers.
 > `report_date` to use the latest completed Helsinki day.
 >
 > Return a short aggregate digest as your final reply for OpenClaw to deliver.
-> Include the report date and timezone, retained article volume, entity and
-> importance shares, observed logical merge checks, committed LLM merges and
-> the confirmation rate when available. Include recorded provider attempts,
-> errors, known USD costs and unpriced calls, with production and shadow
-> figures labeled separately. Highlight relevant operation or model breakdowns
-> and compare with the preceding seven-day baseline where available. Label day
-> and baseline coverage, and identify current pipeline health as a separate
-> snapshot. If the tool call fails, return a short unavailable notice. Report
-> missing values as unavailable and partial counts as observed only. Use only
-> the MCP tool and leave delivery to the automation.
+> Lead with grouping, from `grouping_metrics`: the report date and timezone,
+> the overall attach rate (day versus baseline), the `miss_attribution`
+> counts by class for LLM and title merges, new-thread near misses, and the
+> suspected unrepaired split count. State its `availability` and treat
+> anything other than `complete` as observed only. Then include retained
+> article volume, entity and importance shares, observed logical merge checks,
+> committed LLM merges and the confirmation rate when available. Include
+> recorded provider attempts, errors, known USD costs and unpriced calls, with
+> production and shadow figures labeled separately. Highlight relevant
+> operation or model breakdowns and compare with the preceding seven-day
+> baseline where available. Label day and baseline coverage, and identify
+> current pipeline health as a separate snapshot. If the tool call fails,
+> return a short unavailable notice. Report missing values as unavailable and
+> partial counts as observed only. Use only the MCP tool and leave delivery to
+> the automation.
 
 If the production importance cutoff changes, update the prompt with both the
 verified cutoff and its source.
 
 ## Interpret the rollups
+
+### Grouping first
+
+`grouping_metrics` (day and baseline) is read from the clusterer's
+`article_cluster_decisions` log and answers whether articles are being grouped
+correctly. Check `availability` first: `complete` means every assignment has a
+logged decision, `partial` means some assignments predate the log or were not
+logged (`unlogged_assignments`), and `unavailable` means none were. Then read
+`attach_rate` (dedup, llm, overall), `pool_health`, `llm_error_rate`,
+`near_misses` (new threads created although a presented candidate scored at
+least `near_miss_score`, default 0.35), `per_source`, and
+`suspected_unrepaired_splits`.
+
+`miss_attribution` explains each committed merge, meaning a story the
+clusterer first split into two threads. It is keyed by merge method (`llm`,
+`title`), and each merge is attributed to the decision that created the
+absorbed thread:
+
+- `classifier_split`: the kept thread was shown to the classifier, which still
+  started a new thread. This points to the classify prompt or model.
+- `cap_cut`: the kept thread was scored but not presented because of the
+  classifier candidate cap (`CLUSTERER_MAX_CLASSIFIER_CANDIDATES`). Consider
+  raising the cap.
+- `retrieval_miss`: the kept thread was not in the logged candidate pool at
+  all. This points to candidate selection (windows, entity or topic overlap).
+- `dedup_or_blocked`: the absorbed thread was founded by a dedup or blocked
+  decision, not the classifier.
+- `unattributed`: no founding decision is logged, for example before rollout or
+  after retention purged it. Do not read it as a classifier fault.
+
+`suspected_unrepaired_splits` counts surviving threads created within 48 hours
+that share entities or title wording and that the merge pass has not repaired.
+Pass `near_miss_score` to `daily_metrics` to tune the near-miss threshold. The
+janitor keeps decision rows for 30 days by default
+(`JANITOR_CLUSTER_DECISION_RETENTION_DAYS`), and `CLUSTERER_DECISION_LOG_POOL_SIZE`
+(default 20) bounds how many scored candidates each row records.
+
+### Other rollups
 
 - The day and baseline use local calendar dates with inclusive start and
   exclusive end UTC bounds. Daylight-saving transitions can produce a 23- or

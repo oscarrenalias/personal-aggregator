@@ -119,6 +119,7 @@ At process startup, every service calls `aggregator_common.load_env()` (python-d
 | `CLUSTERER_MAX_CLASSIFIER_CANDIDATES` | `5` | Maximum candidate threads passed to the LLM classifier per article |
 | `CLUSTERER_CLASSIFY_PROMPT_VARIANT` | `v1` | Prompt variant for `clusterer.classify`; must be a registered variant (`v1`, `v2`, or `v3`); invalid values fail at startup; `v2` is the gpt-6-luna-calibrated classify prompt; `v3` is the attach-by-default bias variant (prefers assigning articles to existing threads, per ADR-1cb48609); cutover target: `v3` |
 | `CLUSTERER_MERGE_PROMPT_VARIANT` | `v1` | Prompt variant for `clusterer.merge`; must be a registered variant (`v1`, `v2`, or `v4b`); invalid values fail at startup; `v4b` = specific-subject prompt screened offline per ADR-f8cc0455 and validated via shadow; cutover target: `v4b` |
+| `CLUSTERER_DECISION_LOG_POOL_SIZE` | `20` | Scored candidates recorded per `llm`/`llm_error` row in `article_cluster_decisions` (≥1); presented candidates beyond this rank are always logged. Log-only: does not change candidate selection |
 
 ## janitor
 
@@ -128,6 +129,7 @@ At process startup, every service calls `aggregator_common.load_env()` (python-d
 | `JANITOR_THREAD_RETENTION_DAYS` | `30` | Days to retain archived threads before permanent deletion (replaces `CLUSTERER_THREAD_RETENTION_DAYS`) |
 | `JANITOR_BRIEF_RETENTION_DAYS` | `30` | Days to retain completed briefs before pruning (replaces `BRIEF_RETENTION_DAYS`) |
 | `JANITOR_LLM_TELEMETRY_RETENTION_DAYS` | `30` | Days to retain LLM call telemetry rows before purging |
+| `JANITOR_CLUSTER_DECISION_RETENTION_DAYS` | `30` | Days to retain `article_cluster_decisions` grouping decision rows before purging (≥0); must cover the 8 calendar days a full `daily_metrics` grouping report needs |
 | `JANITOR_PODCAST_RETENTION_DAYS` | `7` | Days to retain podcast episodes before purging (also removes MP3 files from disk) |
 | `JANITOR_RUN_HOUR` | `4` | Hour of day (in `JANITOR_TIMEZONE`) to run the retention sweep |
 | `JANITOR_TIMEZONE` | `UTC` | Timezone for scheduling the daily retention sweep |
