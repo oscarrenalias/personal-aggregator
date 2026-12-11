@@ -17,7 +17,7 @@ from aggregator_common.experiment import CallOutcome
 from aggregator_common.llm_params import apply_reasoning_params
 from aggregator_common.models import Article, ArticleClusterDecision, ClustererObservationCoverage, Thread, ThreadMembership
 from aggregator_common.queries import list_unassigned_ready_articles
-from aggregator_clusterer.candidates import CandidateMatch, get_candidates
+from aggregator_clusterer.candidates import CandidateMatch, get_candidate_pool
 from aggregator_clusterer.classification import classify_article, is_section_title_blocked
 from aggregator_clusterer.config import ClustererSettings
 from aggregator_clusterer.consolidate import MergeCheckResult, run_aging_pass, run_consolidation_pass
@@ -491,6 +491,80 @@ def _record_dedup_decision(session: Session, art: Article, thread_id: int, label
     _record_decision(session, **fields)
 
 
+def _llm_decision_fields(
+    art: Article,
+    result,
+    pool: list[CandidateMatch],
+    presented: list[CandidateMatch],
+    settings: ClustererSettings,
+) -> dict:
+    """Fields shared by llm and llm_error decision rows."""
+    return dict(
+        decided_at=datetime.now(tz=timezone.utc),
+        article_id=art.id,
+        source_id=art.source_id,
+        pool_size=len(pool),
+        presented_count=len(presented),
+        candidates=_build_candidates_json(pool, presented, settings.clusterer_decision_log_pool_size),
+        classifier_input=result.user_message,
+        model=result.model,
+        prompt_variant=result.prompt_variant,
+        llm_thread_id=result.raw_thread_id,
+    )
+
+
+def _record_llm_error_decision(
+    session: Session,
+    art: Article,
+    result,
+    pool: list[CandidateMatch],
+    presented: list[CandidateMatch],
+    settings: ClustererSettings,
+) -> None:
+    try:
+        fields = _llm_decision_fields(art, result, pool, presented, settings)
+        message = f"{result.error_status or 'error'}: {result.error or ''}"
+        fields.update(path="llm_error", created_thread=False, error=message[:2048])
+    except Exception:
+        logger.error("Failed to build llm_error decision row for article %s; skipping row", art.id, exc_info=True)
+        return
+    _record_decision(session, **fields)
+
+
+def _record_llm_decision(
+    session: Session,
+    art: Article,
+    result,
+    result_thread_id: int | None,
+    pool: list[CandidateMatch],
+    presented: list[CandidateMatch],
+    settings: ClustererSettings,
+) -> None:
+    try:
+        fields = _llm_decision_fields(art, result, pool, presented, settings)
+        # A new thread is created when the label has no target, the raw ID was
+        # not presented (discarded), or the target thread vanished (upsert fallback).
+        created = result.thread_id is None or result_thread_id != result.thread_id
+        chosen_rank = None
+        if not created and result_thread_id is not None:
+            for idx, cand in enumerate(pool):
+                if cand.thread_id == result_thread_id:
+                    chosen_rank = idx + 1
+                    break
+        fields.update(
+            path="llm",
+            label=getattr(result.label, "value", result.label),
+            result_thread_id=result_thread_id,
+            created_thread=created,
+            chosen_rank=chosen_rank,
+            confidence=result.confidence,
+        )
+    except Exception:
+        logger.error("Failed to build llm decision row for article %s; skipping row", art.id, exc_info=True)
+        return
+    _record_decision(session, **fields)
+
+
 def _run_one_cycle(
     settings: ClustererSettings,
     session_factory,
@@ -562,6 +636,7 @@ def _run_one_cycle(
                     work_session.commit()
                     continue
 
+                llm_ctx = None
                 dedup = check_duplicate(work_session, art, settings)
                 if dedup is not None:
                     logger.debug(
@@ -574,18 +649,21 @@ def _run_one_cycle(
                         work_session, art, dedup.thread_id, dedup.classification_label
                     )
                 else:
-                    candidates = get_candidates(work_session, art, settings)
-                    top_n = min(settings.clusterer_max_classifier_candidates, len(candidates))
-                    result = classify_article(art, candidates[:top_n], work_session, settings)
+                    pool, selected = get_candidate_pool(work_session, art, settings)
+                    top_n = min(settings.clusterer_max_classifier_candidates, len(selected))
+                    presented = selected[:top_n]
+                    result = classify_article(art, presented, work_session, settings)
                     if result.is_error:
                         logger.warning(
                             "Classification error for article %d (%s); skipping — article stays unassigned for retry",
                             art.id,
                             result.reason,
                         )
+                        _record_llm_error_decision(work_session, art, result, pool, presented, settings)
                         work_session.commit()
                         continue
                     process_classification(work_session, art, result, settings)
+                    llm_ctx = (result, pool, presented)
 
                 # Flush so the ThreadMembership row has its IDs, then read it
                 # to learn which thread was touched (handles both new and existing).
@@ -596,6 +674,13 @@ def _run_one_cycle(
                 if tm is not None:
                     touched_thread_ids.add(tm.thread_id)
                     assigned_this_article = True
+
+                if llm_ctx is not None:
+                    _record_llm_decision(
+                        work_session, art, llm_ctx[0],
+                        tm.thread_id if tm is not None else None,
+                        llm_ctx[1], llm_ctx[2], settings,
+                    )
 
                 work_session.commit()
             except Exception:
