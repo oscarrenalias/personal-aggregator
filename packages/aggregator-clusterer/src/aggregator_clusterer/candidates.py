@@ -98,6 +98,23 @@ def get_candidates(
     return get_candidate_pool(session, article, settings)[1]
 
 
+def select_candidates(
+    pool: list[CandidateMatch],
+    title_threshold: float,
+    cap: int,
+) -> list[CandidateMatch]:
+    """Select the candidates handed to the classifier from a scored pool.
+
+    ``pool`` must be sorted by composite_score descending. Guaranteed title
+    matches (title_jaccard >= ``title_threshold``) come first and are never cut
+    by the cap; the rest fill up to ``cap`` in composite order.
+    """
+    guaranteed = [c for c in pool if c.signals["title_jaccard"] >= title_threshold]
+    others = [c for c in pool if c.signals["title_jaccard"] < title_threshold]
+    remaining = max(0, cap - len(guaranteed))
+    return guaranteed + others[:remaining]
+
+
 def get_candidate_pool(
     session: Session,
     article: Article,
@@ -224,9 +241,9 @@ def get_candidate_pool(
     # Guaranteed inclusion: threads whose representative_title is a near-duplicate
     # of the article title must reach the classifier even if they score low on
     # entity/topic/fts overlap and would otherwise be cut by the cap.
-    threshold = settings.clusterer_title_jaccard_threshold
-    cap = settings.clusterer_max_candidate_threads
-    guaranteed = [c for c in candidates if c.signals["title_jaccard"] >= threshold]
-    others = [c for c in candidates if c.signals["title_jaccard"] < threshold]
-    remaining = max(0, cap - len(guaranteed))
-    return list(candidates), guaranteed + others[:remaining]
+    selected = select_candidates(
+        candidates,
+        settings.clusterer_title_jaccard_threshold,
+        settings.clusterer_max_candidate_threads,
+    )
+    return list(candidates), selected

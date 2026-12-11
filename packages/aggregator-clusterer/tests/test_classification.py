@@ -14,8 +14,10 @@ from aggregator_clusterer.classification import (
     _SYSTEM_PROMPT_V3,
     _TITLE_LIMIT,
     _build_system_prompt,
+    _attempt,
     _truncate_title,
     classify_article,
+    parse_classification_content,
     is_section_title_blocked,
 )
 from aggregator_clusterer.config import ClustererSettings
@@ -952,3 +954,76 @@ class TestClassifyLLMSettings:
 
         assert kwargs["model"] == "gpt-4.1"
         assert "reasoning_effort" not in kwargs
+
+
+_PARSE_CASES = [
+    (
+        "valid_attach",
+        json.dumps({"label": "same_thread_new_fact", "thread_id": 7, "confidence": 0.8,
+                    "new_facts": ["f"], "reason": "r", "thread_title": "T"}),
+        "ok", None,
+        {"label": "same_thread_new_fact", "thread_id": 7, "raw_thread_id": 7, "confidence": 0.8,
+         "new_facts": ["f"], "reason": "r", "thread_title": "T"},
+    ),
+    (
+        "valid_new_thread",
+        json.dumps({"label": "new_thread", "thread_id": None, "confidence": 0.9, "thread_title": "N"}),
+        "ok", None,
+        {"label": "new_thread", "thread_id": None, "raw_thread_id": None, "confidence": 0.9,
+         "new_facts": [], "reason": "", "thread_title": "N"},
+    ),
+    (
+        "non_presented_thread_id",
+        json.dumps({"label": "same_thread_new_fact", "thread_id": 99, "confidence": 0.5}),
+        "ok", None,
+        {"label": "same_thread_new_fact", "thread_id": None, "raw_thread_id": 99, "confidence": 0.5,
+         "new_facts": [], "reason": "", "thread_title": None},
+    ),
+    ("empty_content", "", "parse_error", "empty_content", None),
+    ("invalid_json", "not json", "parse_error", "json_parse_error: Expecting value: line 1 column 1 (char 0)", None),
+    (
+        "invalid_label",
+        json.dumps({"label": "bogus", "thread_id": None}),
+        "parse_error", "invalid_label: 'bogus' is not a valid ClassificationLabel", None,
+    ),
+    (
+        "confidence_out_of_range",
+        json.dumps({"label": "new_thread", "confidence": 5}),
+        "ok", None,
+        {"label": "new_thread", "thread_id": None, "raw_thread_id": None, "confidence": 1.0,
+         "new_facts": [], "reason": "", "thread_title": None},
+    ),
+]
+
+
+class TestParseClassificationContent:
+    @pytest.mark.parametrize(
+        "content,status,error,output",
+        [c[1:] for c in _PARSE_CASES],
+        ids=[c[0] for c in _PARSE_CASES],
+    )
+    def test_attempt_outcome_matches_parser(self, content, status, error, output):
+        presented = {7, 8}
+        response = _mock_response(content)
+        with patch("litellm.completion", return_value=response):
+            outcome = _attempt({}, presented)
+
+        assert outcome.status == status
+        assert outcome.error == error
+        assert outcome.output == output
+        assert outcome.raw_output == (content or "")
+        assert outcome.attempts == 1
+        assert outcome.request_ids == []
+        assert outcome.response is response
+        if status == "ok":
+            assert outcome.value.label.value == output["label"]
+            assert outcome.value.thread_id == output["thread_id"]
+            assert outcome.value.confidence == output["confidence"]
+        else:
+            assert outcome.value is None
+
+        parsed = parse_classification_content(content, presented)
+        assert parsed.status == status
+        assert parsed.error == error
+        assert parsed.parsed == output
+        assert (parsed.result is not None) == (status == "ok")

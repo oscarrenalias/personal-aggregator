@@ -5,40 +5,37 @@
 --   articles remain usable.
 -- absorbed_into_direct: first keep_id of a committed merge that absorbed the thread this
 --   decision created. absorbed_into: that chain followed to the final surviving thread.
-WITH decisions AS (
+WITH RECURSIVE decisions AS (
     SELECT d.*
     FROM article_cluster_decisions d
     WHERE d.path = 'llm'
       AND d.decided_at >= now() - interval '30 days'
 ),
--- Earliest committed merge that absorbed each thread created by a decision.
-direct_merge AS (
+-- Earliest committed merge that absorbed each thread.
+first_merge AS (
     SELECT DISTINCT ON (m.absorb_id)
         m.absorb_id,
         m.keep_id
     FROM thread_merge_decisions m
     WHERE m.outcome = 'merged'
-      AND m.absorb_id IN (
-          SELECT result_thread_id FROM decisions
-          WHERE created_thread AND result_thread_id IS NOT NULL
-      )
     ORDER BY m.absorb_id, m.decided_at ASC, m.id ASC
+),
+direct_merge AS (
+    SELECT fm.absorb_id, fm.keep_id
+    FROM first_merge fm
+    WHERE fm.absorb_id IN (
+        SELECT result_thread_id FROM decisions
+        WHERE created_thread AND result_thread_id IS NOT NULL
+    )
 ),
 -- Follow keep_id chains. keep_id < absorb_id on every row, so chains cannot cycle.
 chain AS (
     SELECT dm.absorb_id AS origin_id, dm.keep_id AS current_id, 1 AS depth
     FROM direct_merge dm
     UNION ALL
-    SELECT c.origin_id, nxt.keep_id, c.depth + 1
+    SELECT c.origin_id, fm.keep_id, c.depth + 1
     FROM chain c
-    JOIN LATERAL (
-        SELECT m.keep_id
-        FROM thread_merge_decisions m
-        WHERE m.outcome = 'merged'
-          AND m.absorb_id = c.current_id
-        ORDER BY m.decided_at ASC, m.id ASC
-        LIMIT 1
-    ) nxt ON true
+    JOIN first_merge fm ON fm.absorb_id = c.current_id
 ),
 final_survivor AS (
     SELECT DISTINCT ON (origin_id) origin_id, current_id AS final_id
