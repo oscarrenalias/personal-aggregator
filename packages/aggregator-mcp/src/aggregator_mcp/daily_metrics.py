@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy.orm import Session
 
 from aggregator_mcp.article_metrics import ARTICLE_BASIS, read_article_metrics
+from aggregator_mcp.grouping_metrics import DEFAULT_NEAR_MISS_SCORE, read_grouping_metrics
 from aggregator_mcp.merge_metrics import measure_coverage, read_coverage_intervals, read_merge_metrics
 from aggregator_mcp.provider_metrics import (
     GROUP_FIELDS,
@@ -102,6 +103,49 @@ def _article_comparison(day: dict, baseline: dict) -> dict:
     }
 
 
+def validate_near_miss_score(value: float) -> float:
+    if not isfinite(value) or not 0 <= value <= 1:
+        raise ValueError("near_miss_score must be a finite value between 0 and 1")
+    return value
+
+
+def _grouping_comparison(day: dict, baseline: dict) -> dict:
+    def additive(day_value: int | None, baseline_value: int | None) -> dict:
+        return _compare(day_value, baseline_value, additive=True)
+
+    return {
+        "day_availability": day["availability"],
+        "baseline_availability": baseline["availability"],
+        "assigned": additive(day["assigned"], baseline["assigned"]),
+        "unlogged_assignments": additive(day["unlogged_assignments"], baseline["unlogged_assignments"]),
+        "decision_rows": additive(day["decision_rows"], baseline["decision_rows"]),
+        "decision_rows_by_path": {
+            key: additive(value, baseline["decision_rows_by_path"][key])
+            for key, value in day["decision_rows_by_path"].items()
+        },
+        "llm_error_rate": _compare(day["llm_error_rate"], baseline["llm_error_rate"], additive=False),
+        "attach_rate": {
+            key: _compare(value, baseline["attach_rate"][key], additive=False)
+            for key, value in day["attach_rate"].items()
+        },
+        "confidence": {
+            key: additive(day["confidence"][key], baseline["confidence"][key])
+            for key in ("low_confidence_attach", "low_confidence_new_thread")
+        },
+        "near_misses": additive(day["near_misses"]["count"], baseline["near_misses"]["count"]),
+        "miss_attribution": {
+            method: {
+                klass: additive(count, baseline["miss_attribution"].get(method, {}).get(klass, 0))
+                for klass, count in classes.items()
+            }
+            for method, classes in day["miss_attribution"].items()
+        },
+        "suspected_unrepaired_splits": additive(
+            day["suspected_unrepaired_splits"]["count"], baseline["suspected_unrepaired_splits"]["count"]
+        ),
+    }
+
+
 def _merge_comparison(day: dict, baseline: dict) -> dict:
     day_complete = day["coverage"]["status"] == "complete"
     baseline_complete = baseline["coverage"]["status"] == "complete"
@@ -181,6 +225,7 @@ def build_daily_metrics(
     cutoff: int | None,
     cutoff_source: str | None,
     floors: tuple[float, ...],
+    near_miss_score: float = DEFAULT_NEAR_MISS_SCORE,
 ) -> dict:
     intervals = read_coverage_intervals(session, boundaries[0], boundaries[-1])
     windows = {
@@ -189,6 +234,7 @@ def build_daily_metrics(
     }
     bounds = {}
     article_metrics = {}
+    grouping_metrics = {}
     merge_metrics = {}
     provider_telemetry = {}
     merge_coverage = {}
@@ -199,6 +245,7 @@ def build_daily_metrics(
         coverage = measure_coverage(days, intervals)
         merge_coverage[label] = coverage
         article_metrics[label] = read_article_metrics(session, start, end, cutoff, cutoff_source)
+        grouping_metrics[label] = read_grouping_metrics(session, start, end, near_miss_score)
         merge_metrics[label] = read_merge_metrics(session, start, end, coverage, floors)
         provider_telemetry[label] = read_provider_metrics(session, start, end)
 
@@ -212,12 +259,15 @@ def build_daily_metrics(
                 for label, window in provider_telemetry.items()
             },
         },
+        "near_miss_score": near_miss_score,
         "article_metrics": article_metrics,
+        "grouping_metrics": grouping_metrics,
         "merge_metrics": merge_metrics,
         "provider_telemetry": provider_telemetry,
         "comparisons": {
             "baseline_calendar_days": BASELINE_DAYS,
             "article_metrics": _article_comparison(article_metrics["day"], article_metrics["baseline"]),
+            "grouping_metrics": _grouping_comparison(grouping_metrics["day"], grouping_metrics["baseline"]),
             "merge_metrics": _merge_comparison(merge_metrics["day"], merge_metrics["baseline"]),
             "provider_telemetry": _provider_comparison(provider_telemetry["day"], provider_telemetry["baseline"]),
         },
