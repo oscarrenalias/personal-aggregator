@@ -11,6 +11,9 @@ class JanitorSettings(BaseSettings):
     janitor_merge_observation_retention_days: int = Field(
         30, ge=0, description="Days to retain merge decisions and clusterer observation coverage"
     )
+    janitor_cluster_decision_retention_days: int = Field(
+        30, ge=0, description="Days to retain article cluster decision log rows before purging"
+    )
     janitor_podcast_retention_days: int = Field(7, description="Days to retain podcast episodes before purging (also removes MP3 files from disk)")
     janitor_run_hour: int = Field(4, description="Hour of day (in janitor_timezone) to run the retention sweep")
     janitor_timezone: str = Field("UTC", description="Timezone for scheduling the retention sweep")

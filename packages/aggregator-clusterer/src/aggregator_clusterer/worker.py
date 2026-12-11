@@ -15,9 +15,9 @@ from aggregator_common import experiment
 from aggregator_common.db import SessionFactory as _DefaultSessionFactory
 from aggregator_common.experiment import CallOutcome
 from aggregator_common.llm_params import apply_reasoning_params
-from aggregator_common.models import Article, ClustererObservationCoverage, Thread, ThreadMembership
+from aggregator_common.models import Article, ArticleClusterDecision, ClustererObservationCoverage, Thread, ThreadMembership
 from aggregator_common.queries import list_unassigned_ready_articles
-from aggregator_clusterer.candidates import get_candidates
+from aggregator_clusterer.candidates import CandidateMatch, get_candidates
 from aggregator_clusterer.classification import classify_article, is_section_title_blocked
 from aggregator_clusterer.config import ClustererSettings
 from aggregator_clusterer.consolidate import MergeCheckResult, run_aging_pass, run_consolidation_pass
@@ -404,6 +404,93 @@ def _mark_consolidation_done(session: Session) -> None:
     )
 
 
+def _build_candidates_json(
+    pool: list[CandidateMatch],
+    presented: list[CandidateMatch],
+    log_pool_size: int,
+) -> list[dict]:
+    """Build the decision-log candidates JSON.
+
+    Includes the first ``log_pool_size`` pool entries plus any presented entry
+    ranked beyond that, ordered by rank. ``rank`` is the 1-based index in
+    ``pool``; ``presented`` marks entries handed to the classifier. Signals are
+    stored unrounded.
+    """
+    presented_ids = {c.thread_id for c in presented}
+    entries = []
+    for idx, cand in enumerate(pool):
+        rank = idx + 1
+        is_presented = cand.thread_id in presented_ids
+        if rank > log_pool_size and not is_presented:
+            continue
+        entries.append(
+            {
+                "thread_id": cand.thread_id,
+                "rank": rank,
+                "composite_score": cand.composite_score,
+                "presented": is_presented,
+                "signals": dict(cand.signals),
+            }
+        )
+    entries.sort(key=lambda e: e["rank"])
+    return entries
+
+
+def _record_decision(session: Session, **fields) -> ArticleClusterDecision:
+    """Single seam inserting an ArticleClusterDecision row (add + flush)."""
+    row = ArticleClusterDecision(**fields)
+    session.add(row)
+    session.flush()
+    return row
+
+
+def _record_blocked_decision(session: Session, art: Article) -> None:
+    """Write one blocked row per article; no-op if one already exists."""
+    try:
+        existing = session.execute(
+            select(ArticleClusterDecision.id)
+            .where(
+                ArticleClusterDecision.article_id == art.id,
+                ArticleClusterDecision.path == "blocked",
+            )
+            .limit(1)
+        ).first()
+        if existing is not None:
+            return
+        fields = dict(
+            decided_at=datetime.now(tz=timezone.utc),
+            article_id=art.id,
+            source_id=art.source_id,
+            path="blocked",
+            created_thread=False,
+        )
+    except Exception:
+        logger.error("Failed to build blocked decision row for article %s; skipping row", art.id, exc_info=True)
+        return
+    _record_decision(session, **fields)
+
+
+def _record_dedup_decision(session: Session, art: Article, thread_id: int, label) -> None:
+    try:
+        fields = dict(
+            decided_at=datetime.now(tz=timezone.utc),
+            article_id=art.id,
+            source_id=art.source_id,
+            path="dedup",
+            label=getattr(label, "value", label),
+            result_thread_id=thread_id,
+            created_thread=False,
+            candidates=None,
+            classifier_input=None,
+            pool_size=None,
+            presented_count=None,
+        )
+    except Exception:
+        logger.error("Failed to build dedup decision row for article %s; skipping row", art.id, exc_info=True)
+        return
+    _record_decision(session, **fields)
+
+
 def _run_one_cycle(
     settings: ClustererSettings,
     session_factory,
@@ -471,6 +558,7 @@ def _run_one_cycle(
                     continue
 
                 if is_section_title_blocked(art, settings):
+                    _record_blocked_decision(work_session, art)
                     work_session.commit()
                     continue
 
@@ -482,6 +570,9 @@ def _run_one_cycle(
                         dedup.thread_id,
                     )
                     process_classification(work_session, art, dedup, settings)
+                    _record_dedup_decision(
+                        work_session, art, dedup.thread_id, dedup.classification_label
+                    )
                 else:
                     candidates = get_candidates(work_session, art, settings)
                     top_n = min(settings.clusterer_max_classifier_candidates, len(candidates))
