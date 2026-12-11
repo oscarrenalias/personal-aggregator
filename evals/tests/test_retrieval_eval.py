@@ -72,7 +72,7 @@ def test_ties_and_one_ulp_no_spurious_mismatch():
     s = _sig(entity=0.5)
     s2 = _sig(entity=0.5)
     specs = [(1, s), (2, s2), (3, _sig(entity=0.4))]
-    rec = _record(2, specs, presented_n=2)
+    rec = _record(2, specs, presented_n=3)
     # one-ulp-apart composites, logged in true order
     hi = 0.5
     lo = math.nextafter(hi, 0.0)
@@ -85,7 +85,7 @@ def test_ties_and_one_ulp_no_spurious_mismatch():
 
 def test_tie_broken_by_logged_rank():
     s = _sig(entity=0.5)
-    rec = _record(3, [(1, s), (2, s), (3, s)], presented_n=2)
+    rec = _record(3, [(1, s), (2, s), (3, s)], presented_n=3)
     for c in rec["candidates"]:
         c["composite_score"] = 0.5
     # shuffle the order of the logged list; rank still decides
@@ -117,6 +117,9 @@ def test_title_match_survives_low_composite():
     specs = [(100 + i, _sig(entity=1.0 - 0.05 * i)) for i in range(12)]
     specs.append((500, _sig(title=0.9)))  # lowest composite, guaranteed title match
     rec = _record(6, specs, presented_n=5)
+    # production presents the guaranteed title match plus the top 4 by composite
+    for c in rec["candidates"]:
+        c["presented"] = c["thread_id"] == 500 or c["rank"] <= 4
     res = _run([rec], {6: ("500", "human")})
     prod = res["configs"]["production"]["all"]
     assert prod["recall@presented"] == 1.0
@@ -129,12 +132,14 @@ def test_reweighting_reorders_pool():
     b = _sig(title=0.6)              # title-heavy but below title threshold
     specs = [(1, a), (2, b)]
     rec = _record(7, specs, presented_n=1)
-    res = _run([rec], {7: ("2", "human")})
+    # a classifier cap of 1 makes the pool order decide who is presented
+    prod = dict(re_.load_configs(CONFIGS)["production"], max_classifier_candidates=1)
+    res = _run([rec], {7: ("2", "human")}, configs={"production": prod})
     assert res["configs"]["production"]["all"]["recall@presented"] == 0.0
+    assert res["configs"]["production"]["all"]["replay_mismatches"] == 0
     heavy = {"weights": {"entity": 0.0, "topic": 0.0, "fts": 0.0, "url": 0.0, "title": 1.0, "time": 0.0},
              "max_candidate_threads": 10, "max_classifier_candidates": 1,
              "title_jaccard_threshold": 0.7}
-    prod = res_cfg = re_.load_configs(CONFIGS)["production"]
     res = _run([rec], {7: ("2", "human")}, configs={"production": prod, "heavy": heavy})
     assert res["configs"]["heavy"]["all"]["recall@presented"] == 1.0
     assert res["configs"]["heavy"]["all"]["median_gold_rank"] == 1

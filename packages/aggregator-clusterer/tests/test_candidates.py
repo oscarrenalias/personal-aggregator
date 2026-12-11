@@ -360,7 +360,15 @@ class TestCompositeFromSignals:
             make_thread(db_session, title=f"Nvidia chips thread number {i}")
         pool, _ = get_candidate_pool(db_session, article, _SETTINGS)
         assert pool
-        window_hours = float(_SETTINGS.clusterer_candidate_window_hours_fast)
+        # Mirror get_candidate_pool's window choice: fast window only for a recent article.
+        article_ts = article.feed_published_at or article.retrieved_at
+        fast_cutoff = datetime.now(tz=timezone.utc) - timedelta(
+            hours=_SETTINGS.clusterer_candidate_window_hours_fast
+        )
+        if article_ts is None or article_ts >= fast_cutoff:
+            window_hours = float(_SETTINGS.clusterer_candidate_window_hours_fast)
+        else:
+            window_hours = float(_SETTINGS.clusterer_candidate_window_days_slow * 24)
         for c in pool:
             tp = max(0.0, 1.0 - c.signals["time_delta_hours"] / window_hours)
             assert composite_from_signals(c.signals, tp) == c.composite_score
