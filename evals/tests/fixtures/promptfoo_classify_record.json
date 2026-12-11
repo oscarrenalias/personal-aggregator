@@ -31,7 +31,7 @@
    {
     "pass": true,
     "score": 1,
-    "reason": "outcome=correct effective=new",
+    "reason": "outcome=correct effective=11",
     "namedScores": {
      "correct": 1,
      "wrong_split": 0,
@@ -50,7 +50,7 @@
     },
     "metadata": {
      "outcome": "correct",
-     "effective_outcome": "new",
+     "effective_outcome": 11,
      "gold_not_presented": false
     },
     "assertion": {
@@ -60,8 +60,8 @@
    }
   ]
  },
- "id": "6066fa4f-d929-4f19-b8ae-6716299b6252",
- "latencyMs": 1039,
+ "id": "ee835485-716d-4bca-b60a-258a4dc6abcf",
+ "latencyMs": 934,
  "namedScores": {
   "correct": 1,
   "wrong_split": 0,
@@ -71,7 +71,9 @@
   "gold_not_presented": 0
  },
  "prompt": {
-  "label": "v2"
+  "raw": "[{\"role\":\"system\",\"content\":\"You are a news thread classifier. Given an article and a numbered list of candidate threads, decide how to classify the article.\\n\\nRespond with a JSON object only \u2014 no markdown, no commentary. Required fields:\\n- \\\"label\\\": one of [\\\"new_thread\\\", \\\"same_thread_new_fact\\\", \\\"same_thread_new_angle\\\", \\\"same_thread_duplicate\\\", \\\"same_thread_background_only\\\", \\\"correction_or_clarification\\\", \\\"related_new_thread\\\", \\\"irrelevant_or_low_value\\\"]\\n- \\\"thread_id\\\": the integer thread_id of the best-matching candidate thread (must be one of the listed thread_ids), or null if the article starts a new thread\\n- \\\"confidence\\\": a float between 0.0 and 1.0\\n- \\\"new_facts\\\": a list of strings (may be empty) \u2014 concrete new facts the article adds to the thread\\n- \\\"reason\\\": a brief explanation of the classification\\n- \\\"thread_title\\\": a concise, complete-phrase headline (\u226480 characters, never ending mid-word), neutral and objective.\\n  new_thread or related_new_thread: synthesize a title from the article \u2014 do not copy the headline verbatim.\\n  same_thread_new_fact or correction_or_clarification: refresh the title to reflect the latest development.\\n  All other labels: set to null.\\n  Avoid clickbait, sensationalist framing, and exclamation marks.\\n\\nThread scope:\\nA thread follows one ongoing story over time \u2014 the same event, decision, product launch,\\ndispute, election, conflict front, earnings cycle or race weekend. A new development in\\nthat story (a reaction, quote, follow-up, result, price, ruling, departure, review) belongs\\nIN that thread. Use related_new_thread only when the article's central event would deserve\\nits own headline even if the candidate thread did not exist (e.g. a different strike, a\\ndifferent company's product, a different race). When torn between a same_thread_* label\\nand related_new_thread, choose the same_thread_* label.\\n\\nLabel semantics:\\n- new_thread: no candidate thread covers this story\\n- same_thread_new_fact: same story, and the article adds concrete information not already in the thread (thread_id required)\\n- same_thread_new_angle: same story, new perspective, analysis, or reaction without new hard facts (thread_id required)\\n- same_thread_duplicate: same story, nothing beyond what the thread already states (thread_id required)\\n- same_thread_background_only: same story, background/context only (thread_id required)\\n- correction_or_clarification: corrects or clarifies prior reporting in the thread (thread_id required)\\n- related_new_thread: shares context with a candidate but is a separate story by the test above\\n- irrelevant_or_low_value: off-topic or no value\\n\\nExamples:\\n- Thread \\\"Xbox leadership changes as COO departs\\\"; article \\\"Xbox's first COO is out after a few months\\\" \u2192 same_thread_duplicate\\n- Thread \\\"Oslo summit marks progress in Ukraine peace talks\\\"; article \\\"Finnish president hails 'good day for peace' after Oslo summit\\\" \u2192 same_thread_new_angle\\n- Thread \\\"Meta raises capex forecast, projects stronger Q4\\\"; article \\\"Meta reports third-quarter results\\\" \u2192 same_thread_new_fact\\n- Thread \\\"Driver poised to clinch the F1 title\\\"; article \\\"Driver says he may not use the No. 1 next year\\\" \u2192 related_new_thread\\n\\nnew_facts: only facts that are not already stated in the thread's title, summary or known\\nfacts. Never restate the thread headline as a fact. An empty list is correct for\\nduplicates and pure angles.\\n\\nWhen the article fits a candidate thread, set thread_id to that thread's integer id (from the listed candidates).\\nSet thread_id to null when label is new_thread or related_new_thread.\\nOnly use a thread_id from the presented candidate list \u2014 do not invent thread ids.\\n\"},{\"role\":\"user\",\"content\":\"## Article\\nTitle: Acme unveils Orbit phone with satellite messaging\\nSummary: Acme launched the Orbit phone, adding satellite messaging.\\nTopics: tech\\nEntities: Acme\\n\\n## Candidate threads\\nReturn the thread_id of the best match, or null if none fits.\\n\\n### 1. thread_id=11: Acme launches Orbit smartphone\\nSummary: Rolling summary for Acme launches Orbit smartphone.\\nKnown facts: (none)\\n\\n### 2. thread_id=12: Filler story 12 about topic 0\\nSummary: Rolling summary for Filler story 12 about topic 0.\\nKnown facts: (none)\\n\\n### 3. thread_id=13: Filler story 13 about topic 1\\nSummary: Rolling summary for Filler story 13 about topic 1.\\nKnown facts: (none)\\n\\n### 4. thread_id=14: Filler story 14 about topic 2\\nSummary: Rolling summary for Filler story 14 about topic 2.\\nKnown facts: (none)\"}]",
+  "label": "v2",
+  "config": {}
  },
  "promptId": "fb04dcb6970e4c3d1873de51fd5a50d7bb46b3383113602665c350ec40b5f990",
  "promptIdx": 1,
@@ -80,7 +82,8 @@
   "label": "stub"
  },
  "response": {
-  "output": "{\"label\": \"same_thread_new_fact\", \"thread_id\": 11, \"confidence\": 0.9, \"new_facts\": [], \"reason\": \"stub\"}"
+  "output": "{\"label\": \"same_thread_new_fact\", \"thread_id\": 11, \"confidence\": 0.9, \"new_facts\": [], \"reason\": \"stub\"}",
+  "cached": false
  },
  "score": 1,
  "success": true,
@@ -88,7 +91,7 @@
   "description": "decision 101 (11)",
   "vars": {
    "decision_id": 101,
-   "classifier_input": "..."
+   "classifier_input": "## Article\nTitle: Acme unveils Orbit phone with satellite messaging\nSummary: Acme launched the Orbit phone, adding satellite messaging.\nTopics: tech\nEntities: Acme\n\n## Candidate threads\nReturn the thread_id of the best match, or null if none fits.\n\n### 1. thread_id=11: Acme launches Orbit smartphone\nSummary: Rolling summary for Acme launches Orbit smartphone.\nKnown facts: (none)\n\n### 2. thread_id=12: Filler story 12 about topic 0\nSummary: Rolling summary for Filler story 12 about topic 0.\nKnown facts: (none)\n\n### 3. thread_id=13: Filler story 13 about topic 1\nSummary: Rolling summary for Filler story 13 about topic 1.\nKnown facts: (none)\n\n### 4. thread_id=14: Filler story 14 about topic 2\nSummary: Rolling summary for Filler story 14 about topic 2.\nKnown facts: (none)"
   },
   "metadata": {
    "decision_id": 101,
@@ -148,7 +151,7 @@
  },
  "vars": {
   "decision_id": 101,
-  "classifier_input": "..."
+  "classifier_input": "## Article\nTitle: Acme unveils Orbit phone with satellite messaging\nSummary: Acme launched the Orbit phone, adding satellite messaging.\nTopics: tech\nEntities: Acme\n\n## Candidate threads\nReturn the thread_id of the best match, or null if none fits.\n\n### 1. thread_id=11: Acme launches Orbit smartphone\nSummary: Rolling summary for Acme launches Orbit smartphone.\nKnown facts: (none)\n\n### 2. thread_id=12: Filler story 12 about topic 0\nSummary: Rolling summary for Filler story 12 about topic 0.\nKnown facts: (none)\n\n### 3. thread_id=13: Filler story 13 about topic 1\nSummary: Rolling summary for Filler story 13 about topic 1.\nKnown facts: (none)\n\n### 4. thread_id=14: Filler story 14 about topic 2\nSummary: Rolling summary for Filler story 14 about topic 2.\nKnown facts: (none)"
  },
  "metadata": {
   "decision_id": 101,
