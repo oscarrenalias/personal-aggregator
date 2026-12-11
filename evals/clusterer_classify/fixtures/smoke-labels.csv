@@ -1,0 +1,9 @@
+decision_id,gold,tags,notes,labeled_by,labeled_at
+101,11,,,human,2026-12-06
+102,26,,gold cut by classifier cap,human,2026-12-06
+103,99,,gold outside logged pool,human,2026-12-06
+104,new,,,human,2026-12-06
+105,57,,guaranteed title match,human,2026-12-06
+106,61;62,,near-tied composites,human,2026-12-06
+107,71,,,merge,2026-12-06
+108,95,,,merge,2026-12-06

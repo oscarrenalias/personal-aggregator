@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -13,12 +13,42 @@ from aggregator_common.text_norm import normalize_entity
 from aggregator_clusterer.config import ClustererSettings
 from aggregator_common.text_norm import normalize_title_tokens
 
-_ENTITY_W = 0.30
-_TOPIC_W = 0.20
-_FTS_W = 0.20
-_URL_W = 0.10
-_TITLE_W = 0.15
-_TIME_W = 0.05
+CANDIDATE_WEIGHTS: dict[str, float] = {
+    "entity": 0.30,
+    "topic": 0.20,
+    "fts": 0.20,
+    "url": 0.10,
+    "title": 0.15,
+    "time": 0.05,
+}
+
+# Aliases kept for backwards compatibility.
+_ENTITY_W = CANDIDATE_WEIGHTS["entity"]
+_TOPIC_W = CANDIDATE_WEIGHTS["topic"]
+_FTS_W = CANDIDATE_WEIGHTS["fts"]
+_URL_W = CANDIDATE_WEIGHTS["url"]
+_TITLE_W = CANDIDATE_WEIGHTS["title"]
+_TIME_W = CANDIDATE_WEIGHTS["time"]
+
+
+def composite_from_signals(
+    signals: dict,
+    time_proximity: float,
+    weights: Mapping[str, float] = CANDIDATE_WEIGHTS,
+) -> float:
+    """Weighted composite of candidate-retrieval signals.
+
+    ``signals`` uses the CandidateMatch.signals keys; ``time_proximity`` is the
+    normalised 0..1 recency value (not stored in signals).
+    """
+    return (
+        weights["entity"] * signals["entity_overlap"]
+        + weights["topic"] * signals["topic_overlap"]
+        + weights["fts"] * min(signals["fts_score"], 1.0)
+        + weights["url"] * (1.0 if signals["url_match"] else 0.0)
+        + weights["title"] * signals["title_jaccard"]
+        + weights["time"] * time_proximity
+    )
 
 
 @dataclass
@@ -66,6 +96,23 @@ def get_candidates(
     settings: ClustererSettings,
 ) -> list[CandidateMatch]:
     return get_candidate_pool(session, article, settings)[1]
+
+
+def select_candidates(
+    pool: list[CandidateMatch],
+    title_threshold: float,
+    cap: int,
+) -> list[CandidateMatch]:
+    """Select the candidates handed to the classifier from a scored pool.
+
+    ``pool`` must be sorted by composite_score descending. Guaranteed title
+    matches (title_jaccard >= ``title_threshold``) come first and are never cut
+    by the cap; the rest fill up to ``cap`` in composite order.
+    """
+    guaranteed = [c for c in pool if c.signals["title_jaccard"] >= title_threshold]
+    others = [c for c in pool if c.signals["title_jaccard"] < title_threshold]
+    remaining = max(0, cap - len(guaranteed))
+    return guaranteed + others[:remaining]
 
 
 def get_candidate_pool(
@@ -171,27 +218,21 @@ def get_candidate_pool(
         # Normalise time proximity: 1.0 at t=0, 0.0 at the window boundary
         time_proximity = max(0.0, 1.0 - time_delta_hours / window_hours)
 
-        composite_score = (
-            _ENTITY_W * entity_overlap
-            + _TOPIC_W * topic_overlap
-            + _FTS_W * min(fts_score, 1.0)
-            + _URL_W * (1.0 if url_match else 0.0)
-            + _TITLE_W * title_jaccard
-            + _TIME_W * time_proximity
-        )
+        signals = {
+            "entity_overlap": entity_overlap,
+            "topic_overlap": topic_overlap,
+            "fts_score": fts_score,
+            "url_match": url_match,
+            "title_jaccard": title_jaccard,
+            "time_delta_hours": time_delta_hours,
+        }
+        composite_score = composite_from_signals(signals, time_proximity)
 
         candidates.append(
             CandidateMatch(
                 thread_id=thread.id,
                 composite_score=composite_score,
-                signals={
-                    "entity_overlap": entity_overlap,
-                    "topic_overlap": topic_overlap,
-                    "fts_score": fts_score,
-                    "url_match": url_match,
-                    "title_jaccard": title_jaccard,
-                    "time_delta_hours": time_delta_hours,
-                },
+                signals=signals,
             )
         )
 
@@ -200,9 +241,9 @@ def get_candidate_pool(
     # Guaranteed inclusion: threads whose representative_title is a near-duplicate
     # of the article title must reach the classifier even if they score low on
     # entity/topic/fts overlap and would otherwise be cut by the cap.
-    threshold = settings.clusterer_title_jaccard_threshold
-    cap = settings.clusterer_max_candidate_threads
-    guaranteed = [c for c in candidates if c.signals["title_jaccard"] >= threshold]
-    others = [c for c in candidates if c.signals["title_jaccard"] < threshold]
-    remaining = max(0, cap - len(guaranteed))
-    return list(candidates), guaranteed + others[:remaining]
+    selected = select_candidates(
+        candidates,
+        settings.clusterer_title_jaccard_threshold,
+        settings.clusterer_max_candidate_threads,
+    )
+    return list(candidates), selected

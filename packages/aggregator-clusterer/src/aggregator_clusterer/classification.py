@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, field
-from typing import Callable, Optional
+from typing import Callable, NamedTuple, Optional
 
 import litellm
 from sqlalchemy import select
@@ -200,8 +200,8 @@ Only use a thread_id from the presented candidate list — do not invent thread 
 """.format(label_values=_LABEL_VALUES)
 
 
-def _build_system_prompt(variant: str) -> str:
-    """Return the system prompt for the given variant."""
+def build_classify_system_prompt(variant: str) -> str:
+    """Return the classify system prompt for the given variant (v1/v2/v3)."""
     if variant == "v2":
         return _SYSTEM_PROMPT_V2
     if variant == "v3":
@@ -209,6 +209,9 @@ def _build_system_prompt(variant: str) -> str:
     if variant == "v1":
         return _SYSTEM_PROMPT
     raise ValueError(f"unknown classify prompt variant {variant!r}")
+
+
+_build_system_prompt = build_classify_system_prompt
 
 _MAX_SUMMARY_CHARS = 400
 _MAX_FACTS_CHARS = 300
@@ -331,83 +334,34 @@ def _error_result(
     )
 
 
-def _attempt(kwargs: dict, presented_ids: set[int]) -> CallOutcome:
-    """Make one LLM classification attempt and parse the response.
+class ParsedClassification(NamedTuple):
+    """Result of parsing raw LLM classification content."""
 
-    Returns CallOutcome with:
-    - status="ok"          → value is ClassificationResult, output is the parsed dict
-    - status="parse_error" → empty content, invalid JSON, or missing/invalid label
-    - status="api_error"   → non-timeout completion exception
-    - status="timeout"     → litellm timeout exception
-    Thread_id outside presented candidates is coerced to None (ok).
+    status: str  # "ok" | "parse_error"
+    result: Optional[ClassificationResult]
+    parsed: Optional[dict]  # includes raw_thread_id; None on parse_error
+    error: Optional[str]
+
+
+def parse_classification_content(
+    content: Optional[str], presented_ids: set[int]
+) -> ParsedClassification:
+    """Parse raw LLM content into a classification.
+
+    Pure (no I/O). Thread_id outside presented_ids is coerced to None (ok).
     """
-    try:
-        response = litellm.completion(**kwargs)
-    except litellm.exceptions.Timeout as exc:
-        return CallOutcome(
-            status="timeout",
-            value=None,
-            output=None,
-            raw_output=None,
-            attempts=1,
-            request_ids=[],
-            error=str(exc),
-            exception=exc,
-        )
-    except Exception as exc:
-        return CallOutcome(
-            status="api_error",
-            value=None,
-            output=None,
-            raw_output=None,
-            attempts=1,
-            request_ids=[],
-            error=str(exc),
-            exception=exc,
-        )
-
-    content = response.choices[0].message.content
-    raw_output = content or ""
-
     if not content:
-        return CallOutcome(
-            status="parse_error",
-            value=None,
-            output=None,
-            raw_output=raw_output,
-            attempts=1,
-            request_ids=[],
-            error="empty_content",
-            response=response,
-        )
+        return ParsedClassification("parse_error", None, None, "empty_content")
 
     try:
         data = json.loads(content)
     except json.JSONDecodeError as exc:
-        return CallOutcome(
-            status="parse_error",
-            value=None,
-            output=None,
-            raw_output=raw_output,
-            attempts=1,
-            request_ids=[],
-            error=f"json_parse_error: {exc}",
-            response=response,
-        )
+        return ParsedClassification("parse_error", None, None, f"json_parse_error: {exc}")
 
     try:
         label = ClassificationLabel(data["label"])
     except (KeyError, ValueError) as exc:
-        return CallOutcome(
-            status="parse_error",
-            value=None,
-            output=None,
-            raw_output=raw_output,
-            attempts=1,
-            request_ids=[],
-            error=f"invalid_label: {exc}",
-            response=response,
-        )
+        return ParsedClassification("parse_error", None, None, f"invalid_label: {exc}")
 
     # thread_id must be None for labels that don't attach to an existing thread,
     # and must be one of the presented candidate ids to guard against hallucinated ids.
@@ -451,10 +405,63 @@ def _attempt(kwargs: dict, presented_ids: set[int]) -> CallOutcome:
         "reason": reason,
         "thread_title": thread_title,
     }
+    return ParsedClassification("ok", result, parsed_output, None)
+
+
+def _attempt(kwargs: dict, presented_ids: set[int]) -> CallOutcome:
+    """Make one LLM classification attempt and parse the response.
+
+    Returns CallOutcome with:
+    - status="ok"          → value is ClassificationResult, output is the parsed dict
+    - status="parse_error" → empty content, invalid JSON, or missing/invalid label
+    - status="api_error"   → non-timeout completion exception
+    - status="timeout"     → litellm timeout exception
+    Thread_id outside presented candidates is coerced to None (ok).
+    """
+    try:
+        response = litellm.completion(**kwargs)
+    except litellm.exceptions.Timeout as exc:
+        return CallOutcome(
+            status="timeout",
+            value=None,
+            output=None,
+            raw_output=None,
+            attempts=1,
+            request_ids=[],
+            error=str(exc),
+            exception=exc,
+        )
+    except Exception as exc:
+        return CallOutcome(
+            status="api_error",
+            value=None,
+            output=None,
+            raw_output=None,
+            attempts=1,
+            request_ids=[],
+            error=str(exc),
+            exception=exc,
+        )
+
+    content = response.choices[0].message.content
+    parsed = parse_classification_content(content, presented_ids)
+
+    if parsed.status != "ok":
+        return CallOutcome(
+            status="parse_error",
+            value=None,
+            output=None,
+            raw_output=content or "",
+            attempts=1,
+            request_ids=[],
+            error=parsed.error,
+            response=response,
+        )
+
     return CallOutcome(
         status="ok",
-        value=result,
-        output=parsed_output,
+        value=parsed.result,
+        output=parsed.parsed,
         raw_output=content,
         attempts=1,
         request_ids=[],

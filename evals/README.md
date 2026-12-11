@@ -4,6 +4,7 @@ Offline evaluation tooling for LLM prompt variants, using [promptfoo](https://ww
 
 - **`clusterer.merge`** — "are these two threads the same story?" (accuracy against human labels)
 - **`summarize_rank.rank`** — regression/stability eval for prompt v2 vs v3 (entity extraction); no human labels required
+- **`clusterer.classify`** — grouping evals: labelled classify replay and candidate-retrieval re-scoring (see [Grouping evals](#grouping-evals))
 
 **Why offline evals?** ADR-f8cc0455 requires that every prompt or model change be screened against a frozen, human-labelled dataset before being promoted to production or entered into a shadow experiment. ADR-9687cb01 covers the shadow experiment phase that follows.
 
@@ -39,6 +40,7 @@ evals/
     fixtures/
       smoke-dataset.jsonl    # 3 synthetic pairs for smoke tests
       smoke-labels.csv
+  clusterer_classify/        # grouping evals — see "Grouping evals" below
   summarize_rank/
     promptfooconfig.yaml     # the real eval (needs OPENAI_API_KEY + network)
     smoke.promptfooconfig.yaml  # offline smoke eval (stub provider + fixture dataset)
@@ -250,3 +252,83 @@ A dataset file is a frozen snapshot of the prompt inputs as they existed at expo
 ## Ground truth rule
 
 Only rows with `labeled_by=human` in `merge-labels.csv` are ground truth. Labels from an LLM judge (`labeled_by=judge`) are stored for triage but excluded from accuracy metrics by default, per ADR-f8cc0455 rule 2.
+
+---
+
+## Grouping evals
+
+`evals/clusterer_classify/` measures how well the clusterer groups a new article with an existing thread. It has two parts:
+
+- **Classify replay** — replays the logged `clusterer.classify` inputs byte for byte under each prompt (`v1`, `v2`, `v3` in `promptfooconfig.yaml`) and model, parses each response with the production parser (`parse_classification_content`), and scores it against gold labels.
+- **Retrieval eval** — a deterministic, no-LLM re-scoring of the logged candidate pools under named configurations, using the production `composite_from_signals` and `select_candidates`.
+
+Both follow ADR-f8cc0455: datasets are frozen, only `labeled_by=human` labels are ground truth for classify, and the evals are run by hand, never in CI or the `takt merge` gate.
+
+### Operator loop
+
+```
+make eval-classify-export     # prod export -> frozen decisions-<date>.jsonl in datasets/
+make eval-classify-sheet      # unlabelled (or silver-only) decisions -> xlsx labelling sheet
+# ... fill in the sheet's decision column ...
+make eval-classify-import     # sheet -> labels/classify-labels.csv
+make eval-classify            # render tests, run promptfoo, print report
+make eval-classify-report     # re-print the report for the latest results file
+make eval-retrieval           # candidate-retrieval eval (no LLM, no network)
+make eval-classify-smoke      # offline smoke run (stub provider + fixtures)
+```
+
+- `eval-classify-export` runs `export.sql` through `.claude/skills/prod-db/prod-db.sh` and `build_dataset.py`. It samples decisions per stratum (`merge_split`, `near_miss`, `low_confidence`, `attach`, `random`; all `merge_split` decisions are kept) and writes a new dated file; existing datasets are never edited. It also seeds merge-derived silver labels into the labels file (see below).
+- `eval-classify-sheet` takes `LIMIT=` and `SEED=`; `eval-classify-import` reads `CLASSIFY_SHEET` (default `evals/results/classify-label-sheet.xlsx`). The sheet lists decisions with no label, plus decisions that only have a silver label so that a human can confirm them.
+- `eval-classify` accepts `REPEAT=`, `NOCACHE=1`, `MAXCONCURRENCY=`, `LIMIT=`, `SEED=`, `INCLUDE_SILVER=1`, `ONLY_STRATA="<s> ..."` and `EXCLUDE_STRATA="<s> ..."`. `CLASSIFY_DATASET` defaults to the newest file in `datasets/`; `CLASSIFY_LABELS` defaults to `labels/classify-labels.csv`.
+- Use `make eval-view` to browse per-decision outputs in the promptfoo UI.
+- `eval-classify-smoke` renders the 8 synthetic decisions (with `--include-silver`) and runs v1/v2/v3 against the stub provider, which always attaches to the first presented thread. Expected per-prompt counts: 4 correct (101, 105, 106, 107), 4 false_attach (102, 103, 104, 108), 0 wrong_thread, 0 wrong_split, 0 parse_error; `gold_not_presented` = 3 (102, 103, 108); accuracy 50%, prod_agree 25%. Decision 105 is correct because its guaranteed title match, thread 57, is listed first in `classifier_input`, so the stub picks 57. An all-correct smoke report means the assertion is not reading gold/presented_ids.
+
+### Label format
+
+`labels/classify-labels.csv` has the columns `decision_id,gold,tags,notes,labeled_by,labeled_at`.
+
+- `gold` is `new` (the article should start a new thread) or one or more thread IDs separated by `;` (any of them is a correct attach, for example `42;57` when two threads are the same story).
+- `labeled_by` is `human` or `merge`.
+- An existing row for the same `decision_id` is replaced on import.
+
+**Silver labels.** `labeled_by=merge` rows are derived from production merges: when a thread was later merged into another, the decisions that placed articles in the absorbed thread have the surviving thread as gold. They are weaker evidence than human labels:
+
+- **Classify** excludes them by default; `INCLUDE_SILVER=1` (or `render_tests.py --include-silver`) adds them, and the report prints a warning when they are present.
+- **Retrieval** includes them and reports `human` and `merge` rows as separate splits; `--human-only` restricts it to human labels.
+- The labelling sheet re-offers silver-only decisions so that a human can confirm or overrule them. A human label replaces the silver row.
+
+### Outcome classes
+
+Each classify test is scored as one of:
+
+| Class | Meaning |
+|---|---|
+| `correct` | gold `new` and the model started a new thread, or gold set G and the model attached to a thread in G |
+| `wrong_split` | a gold thread was among the presented candidates but the model returned `new_thread` |
+| `false_attach` | gold `new` but the model attached to a thread |
+| `wrong_thread` | gold set G but the model attached to a thread not in G |
+| `parse_error` | the production parser did not return status `ok` |
+
+**`gold_not_presented`.** When none of the gold threads was among the candidates presented to the model, the only correct answer is a new thread, and the case is tagged `gold_not_presented`. Attaching is then a `false_attach`. The report counts these separately because they are retrieval failures, not classifier failures; use the retrieval eval to address them.
+
+The report prints, per prompt × provider, n, accuracy, the count and rate of each failure class, `prod_agree` (how often the outcome equals the logged production outcome — informational only, not an accuracy metric per ADR-f8cc0455 rule 2) and the `gold_not_presented` count, followed by a per-stratum accuracy table.
+
+### Retrieval configs and metrics
+
+`retrieval-configs.yaml` defines named configs; `production` must stay first and mirror the current `ClustererSettings` defaults and `CANDIDATE_WEIGHTS`. Each config sets `weights` (entity, topic, fts, url, title, time), `max_candidate_threads`, `max_classifier_candidates` and `title_jaccard_threshold`. Shipped configs: `production`, `cap10` (classifier cap 10 instead of 5) and `title_heavy` (title weight 0.30, entity 0.20, topic 0.15). Add a config by adding an entry; use `--configs <file>` for another file and `--json` for machine-readable output.
+
+For each config and `labeled_by` split, `retrieval_eval.py` reports:
+
+- `n` — labelled decisions with a gold thread set (gold `new` has nothing to retrieve and is skipped);
+- `recall@presented` — a gold thread is among the candidates sent to the classifier;
+- `recall@selected` — a gold thread survives selection, before the classifier cap;
+- `recall@logged_pool` — a gold thread is in the logged pool at all;
+- `median_gold_rank` and `not_in_logged_pool`;
+- `replay_mismatches` (`production` only) — decisions whose re-scored presented set differs from the logged one.
+
+### Limits
+
+- **Classify replay replays logged inputs.** It cannot test a change to the user-message format, or a candidate count above what was logged, because the replayed message is the logged one. Only the system prompt and model vary. Such changes need a new export after the code change, or a shadow experiment.
+- **Retrieval re-scoring is bounded by the logged pool.** It can reorder and cut the logged candidates but cannot surface a thread that was not in the pool, so `recall@logged_pool` is the ceiling. Improving that needs candidate-generation changes that only live traffic can test.
+- **Time proximity is derived.** The log stores the composite score, not the time-proximity signal, so it is back-computed from the composite and the production weights in `CANDIDATE_WEIGHTS`. If production weights change after a dataset was exported, the derived values drift; `replay_mismatches` for the `production` config detects this (a non-zero count prints a warning with the decision IDs). Re-export the dataset when that happens.
+- **Frozen snapshots age.** Results are only comparable on the same dataset file, and variants can overfit it; shadow testing (ADR-60ce8b01) is still required before cutover.

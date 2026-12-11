@@ -106,4 +106,5 @@ The default is 14 days; 35 covers a month-long experiment with a one-week buffer
 
 **Suites:**
 - `evals/clusterer_merge/` — merge-decision accuracy against human labels; targets `eval-merge-*`.
+- `evals/clusterer_classify/` — grouping evals: `clusterer.classify` replay scored against human gold labels (outcome classes `correct`, `wrong_split`, `false_attach`, `wrong_thread`, `parse_error`) plus a deterministic candidate-retrieval re-scoring eval; targets `eval-classify-*` and `eval-retrieval`. See `evals/README.md` (Grouping evals).
 - `evals/summarize_rank/` — regression/stability eval for `summarize_rank.rank` prompt v2 vs v3 (entity extraction); no human labels required; targets `eval-rank-*`. Metrics: parse failure rate, mae, Spearman rho, flip rate across threshold, v3 entity coverage and median entity count. PASS/FAIL criteria are defined in `spec-499532a1`.

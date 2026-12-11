@@ -1,4 +1,5 @@
 import json
+import re
 
 
 def call_api(prompt: str, options: dict, context: dict) -> dict:
@@ -12,6 +13,34 @@ def call_api(prompt: str, options: dict, context: dict) -> dict:
         if isinstance(msg, dict) and msg.get("role") == "system":
             system_content = msg.get("content", "") or ""
             break
+
+    # Classify eval: must be detected before merge (classify v2/v3 prompts
+    # contain "same story") and rank.
+    user_content = ""
+    for msg in messages:
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            user_content = msg.get("content", "") or ""
+            break
+
+    if "## Candidate threads" in user_content:
+        match = re.search(r"thread_id=(\d+)", user_content)
+        if match:
+            result = {
+                "label": "same_thread_new_fact",
+                "thread_id": int(match.group(1)),
+                "confidence": 0.9,
+                "new_facts": [],
+                "reason": "stub",
+            }
+        else:
+            result = {
+                "label": "new_thread",
+                "thread_id": None,
+                "confidence": 0.9,
+                "new_facts": [],
+                "reason": "stub",
+            }
+        return {"output": json.dumps(result)}
 
     # Rank eval: system prompt references RankResult schema
     is_rank_prompt = "RankResult" in system_content or "importance_score" in system_content
