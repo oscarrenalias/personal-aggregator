@@ -1,0 +1,18 @@
+# Named candidate-retrieval configurations for retrieval_eval.py. `production` must stay first
+# and mirror the current ClustererSettings defaults / CANDIDATE_WEIGHTS.
+configs:
+  production:
+    weights: {entity: 0.30, topic: 0.20, fts: 0.20, url: 0.10, title: 0.15, time: 0.05}
+    max_candidate_threads: 10
+    max_classifier_candidates: 5
+    title_jaccard_threshold: 0.7
+  cap10:
+    weights: {entity: 0.30, topic: 0.20, fts: 0.20, url: 0.10, title: 0.15, time: 0.05}
+    max_candidate_threads: 10
+    max_classifier_candidates: 10
+    title_jaccard_threshold: 0.7
+  title_heavy:
+    weights: {entity: 0.20, topic: 0.15, fts: 0.20, url: 0.10, title: 0.30, time: 0.05}
+    max_candidate_threads: 10
+    max_classifier_candidates: 5
+    title_jaccard_threshold: 0.7
