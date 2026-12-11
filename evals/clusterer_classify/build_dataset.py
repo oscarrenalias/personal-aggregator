@@ -12,13 +12,22 @@ dataset keyed by ``decision_id``. Each record carries the export fields plus
 Strata: merge_split (all), near_miss / low_confidence / attach (up to N each),
 random (N uniform). A decision may carry several strata. Sampling is
 deterministic for a given seed and input. Refuses to overwrite an existing file.
+
+``--labels <csv>`` appends ``labeled_by=merge`` rows (gold = ``absorbed_into_direct``) for
+merge_split records whose keep thread existed at decision time and that have no label yet.
 """
 
 import argparse
+import datetime
 import json
 import random
 import sys
 from pathlib import Path
+
+try:
+    from clusterer_classify import labels as labels_mod
+except ImportError:  # run as a script
+    import labels as labels_mod
 
 NEAR_MISS_THRESHOLD = 0.35
 LOW_CONFIDENCE_THRESHOLD = 0.6
@@ -130,6 +139,50 @@ def build_records(rows: list[dict], per_stratum: int, seed: int) -> list[dict]:
     return out
 
 
+def _parse_ts(value) -> datetime.datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        ts = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=datetime.timezone.utc)
+    return ts
+
+
+def _keep_existed(record: dict, keep_id: int, first_seen) -> bool:
+    """True if the keep thread existed at decision time."""
+    if any(c.get("thread_id") == keep_id for c in record.get("candidates") or []):
+        return True
+    seen, decided = _parse_ts(first_seen), _parse_ts(record.get("decided_at"))
+    return seen is not None and decided is not None and seen < decided
+
+
+def silver_rows(records: list[dict], existing: dict[int, dict], today: str) -> list[dict]:
+    """Merge-derived rows for merge_split records without any label yet."""
+    rows = []
+    for rec in records:
+        did = rec["decision_id"]
+        if did in existing:
+            continue
+        direct = rec.get("absorbed_into_direct")
+        if "merge_split" not in rec.get("strata", []) or not isinstance(direct, dict):
+            continue
+        keep_id = direct.get("thread_id")
+        if keep_id is None or not _keep_existed(rec, keep_id, direct.get("first_seen")):
+            continue
+        rows.append({
+            "decision_id": did,
+            "gold": str(keep_id),
+            "tags": "",
+            "notes": "",
+            "labeled_by": "merge",
+            "labeled_at": today,
+        })
+    return rows
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Build a frozen stratified dataset from classify export.sql output."
@@ -137,6 +190,10 @@ def main(argv=None):
     parser.add_argument("--out", required=True, help="Output JSONL file path")
     parser.add_argument("--per-stratum", type=int, default=60)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--labels",
+        help="Labels CSV; append merge-derived silver rows (never overwrites existing rows)",
+    )
     args = parser.parse_args(argv)
 
     out_path = Path(args.out)
@@ -169,6 +226,13 @@ def main(argv=None):
         for rec in records:
             f.write(json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n")
     print(f"wrote {out_path} ({len(records)} records from {len(rows)} decisions)")
+    if args.labels:
+        existing = labels_mod.load_labels(args.labels)
+        today = datetime.date.today().isoformat()
+        new_rows = silver_rows(records, existing, today)
+        if new_rows:
+            labels_mod.append_labels(args.labels, new_rows)
+        print(f"appended {len(new_rows)} merge labels to {args.labels}")
 
 
 if __name__ == "__main__":

@@ -97,3 +97,68 @@ def test_main_writes_and_refuses_overwrite(tmp_path, monkeypatch, capsys):
         bd.main(["--out", str(out)])
     assert exc.value.code == 1
     assert out.read_text() == before
+
+
+# --- merge-derived silver labels -------------------------------------------
+
+from clusterer_classify import labels as lb  # noqa: E402
+
+
+def _merge_row(i, direct, final, decided="2026-11-10T00:00:00+00:00", cands=()):
+    r = _row(i, created=True, absorbed={"thread_id": final, "first_seen": "2026-11-01T00:00:00+00:00"})
+    r["decided_at"] = decided
+    r["absorbed_into_direct"] = direct
+    r["candidates"] = [{"thread_id": t, "rank": 1, "composite_score": 0.5, "presented": True} for t in cands]
+    return r
+
+
+def _run(tmp_path, rows, labels_path, monkeypatch):
+    out = tmp_path / "ds.jsonl"
+    monkeypatch.setattr("sys.stdin", io.StringIO("\n".join(json.dumps(r) for r in rows)))
+    bd.main(["--out", str(out), "--labels", str(labels_path)])
+    return lb.load_labels(labels_path)
+
+
+def test_silver_uses_direct_across_chain(tmp_path, monkeypatch):
+    row = _merge_row(
+        1,
+        direct={"thread_id": 50, "first_seen": "2026-11-01T00:00:00+00:00"},
+        final=40,
+    )
+    got = _run(tmp_path, [row], tmp_path / "l.csv", monkeypatch)
+    assert got[1]["gold"] == "50"
+    assert got[1]["labeled_by"] == "merge"
+
+
+def test_silver_skips_postdated_keep(tmp_path, monkeypatch):
+    row = _merge_row(
+        1,
+        direct={"thread_id": 50, "first_seen": "2026-11-20T00:00:00+00:00"},
+        final=50,
+    )
+    assert _run(tmp_path, [row], tmp_path / "l.csv", monkeypatch) == {}
+
+
+def test_silver_keep_in_candidates_even_if_postdated(tmp_path, monkeypatch):
+    row = _merge_row(
+        1,
+        direct={"thread_id": 50, "first_seen": "2026-11-20T00:00:00+00:00"},
+        final=50,
+        cands=(50,),
+    )
+    assert _run(tmp_path, [row], tmp_path / "l.csv", monkeypatch)[1]["gold"] == "50"
+
+
+def test_silver_never_overwrites_human(tmp_path, monkeypatch):
+    path = tmp_path / "l.csv"
+    lb.write_labels(
+        path,
+        [{"decision_id": 1, "gold": "new", "tags": "", "notes": "", "labeled_by": "human", "labeled_at": "2026-11-01"}],
+    )
+    rows = [
+        _merge_row(1, {"thread_id": 50, "first_seen": "2026-11-01T00:00:00+00:00"}, 50),
+        _merge_row(2, {"thread_id": 51, "first_seen": "2026-11-01T00:00:00+00:00"}, 51),
+    ]
+    got = _run(tmp_path, rows, path, monkeypatch)
+    assert got[1]["labeled_by"] == "human" and got[1]["gold"] == "new"
+    assert got[2]["labeled_by"] == "merge"
