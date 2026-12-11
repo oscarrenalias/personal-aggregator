@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+
+from aggregator_common.text_norm import normalize_entity, normalize_title_tokens
 
 PATHS = ("blocked", "dedup", "llm", "llm_error")
 RANK_BUCKETS = ("1", "2", "3", "4", "5", ">5")
@@ -13,6 +16,10 @@ LOW_CONFIDENCE = 0.6
 DEFAULT_NEAR_MISS_SCORE = 0.35
 ATTRIBUTION_CLASSES = ("classifier_split", "cap_cut", "retrieval_miss", "dedup_or_blocked", "unattributed")
 MERGE_METHODS = ("llm", "title")
+SPLIT_WINDOW = timedelta(hours=48)
+SPLIT_MIN_SHARED_ENTITIES = 2
+SPLIT_TITLE_JACCARD = 0.5
+SPLIT_MAX_EXAMPLES = 10
 
 
 def _rate(numerator: int, denominator: int) -> float | None:
@@ -57,11 +64,118 @@ def read_miss_attribution(session: Session, start: datetime, end: datetime) -> d
     return result
 
 
+def _entity_set(raw: object) -> dict[str, str]:
+    """Map normalised entity -> original string for a JSONB entity list."""
+    result: dict[str, str] = {}
+    if not isinstance(raw, list):
+        return result
+    for item in raw:
+        if isinstance(item, dict):
+            item = item.get("name")
+        if not isinstance(item, str):
+            continue
+        norm = normalize_entity(item)
+        if norm:
+            result.setdefault(norm, item)
+    return result
+
+
+def read_suspected_unrepaired_splits(
+    session: Session, start: datetime, end: datetime, include_examples: bool = False
+) -> dict:
+    """Count pairs of surviving llm-founded threads that look like one story split in two.
+
+    Founded threads are those whose founding ``llm`` decision falls in ``[start, end)``; each is paired with
+    surviving llm-founded threads within 48 h (partners may lie just outside the window). Absorbed threads are
+    deleted, so joining ``threads`` excludes them; purged founding articles are skipped.
+    """
+    rows = session.execute(
+        text("""
+            SELECT f.decided_at, f.thread_id, f.article_id, t.representative_title,
+                   COALESCE(NULLIF(a.clean_title, ''), a.feed_title) AS title,
+                   a.entities, s.name AS source_name
+            FROM (
+                SELECT DISTINCT ON (d.result_thread_id)
+                       d.result_thread_id AS thread_id, d.article_id, d.decided_at
+                FROM article_cluster_decisions d
+                WHERE d.path = 'llm' AND d.created_thread AND d.result_thread_id IS NOT NULL
+                  AND d.decided_at >= :lo AND d.decided_at < :hi
+                ORDER BY d.result_thread_id, d.decided_at, d.id
+            ) f
+            JOIN threads t ON t.id = f.thread_id
+            JOIN articles a ON a.id = f.article_id
+            LEFT JOIN sources s ON s.id = a.source_id
+            ORDER BY f.decided_at, f.thread_id
+        """),
+        {"lo": start - SPLIT_WINDOW, "hi": end + SPLIT_WINDOW},
+    ).all()
+
+    items = []
+    for r in rows:
+        items.append(
+            {
+                "at": r.decided_at,
+                "in_window": start <= r.decided_at < end,
+                "thread_id": r.thread_id,
+                "title": r.representative_title,
+                "source": r.source_name,
+                "entities": _entity_set(r.entities),
+                "tokens": normalize_title_tokens(r.title) if r.title else frozenset(),
+            }
+        )
+
+    entity_index: dict[str, list[int]] = defaultdict(list)
+    token_index: dict[str, list[int]] = defaultdict(list)
+    count = 0
+    examples: list[dict] = []
+    for j, cur in enumerate(items):
+        shared_entities: Counter[int] = Counter()
+        shared_tokens: Counter[int] = Counter()
+        for ent in cur["entities"]:
+            for i in reversed(entity_index[ent]):
+                if cur["at"] - items[i]["at"] > SPLIT_WINDOW:
+                    break
+                shared_entities[i] += 1
+        for tok in cur["tokens"]:
+            for i in reversed(token_index[tok]):
+                if cur["at"] - items[i]["at"] > SPLIT_WINDOW:
+                    break
+                shared_tokens[i] += 1
+        for i in sorted(set(shared_entities) | set(shared_tokens)):
+            prev = items[i]
+            if not (cur["in_window"] or prev["in_window"]):
+                continue
+            entity_hit = shared_entities[i] >= SPLIT_MIN_SHARED_ENTITIES
+            union = len(cur["tokens"]) + len(prev["tokens"]) - shared_tokens[i]
+            title_hit = union > 0 and shared_tokens[i] / union >= SPLIT_TITLE_JACCARD
+            if not (entity_hit or title_hit):
+                continue
+            count += 1
+            if include_examples and len(examples) < SPLIT_MAX_EXAMPLES:
+                examples.append(
+                    {
+                        "thread_ids": [prev["thread_id"], cur["thread_id"]],
+                        "titles": [prev["title"], cur["title"]],
+                        "sources": [prev["source"], cur["source"]],
+                        "shared_entities": sorted(
+                            prev["entities"][e] for e in cur["entities"] if e in prev["entities"]
+                        ),
+                    }
+                )
+        for ent in cur["entities"]:
+            entity_index[ent].append(j)
+        for tok in cur["tokens"]:
+            token_index[tok].append(j)
+
+    return {"count": count, "examples": examples if include_examples else []}
+
+
 def read_grouping_metrics(
     session: Session,
     start: datetime,
     end: datetime,
     near_miss_score: float = DEFAULT_NEAR_MISS_SCORE,
+    include_examples: bool = False,
 ) -> dict:
     """Compute grouping metrics for ``[start, end)``. Read-only, runs in the caller's session."""
     params = {"start": start, "end": end}
@@ -198,4 +312,5 @@ def read_grouping_metrics(
         },
         "near_misses": {"near_miss_score": near_miss_score, "count": near_misses},
         "miss_attribution": read_miss_attribution(session, start, end),
+        "suspected_unrepaired_splits": read_suspected_unrepaired_splits(session, start, end, include_examples),
     }
