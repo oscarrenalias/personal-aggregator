@@ -1,0 +1,34 @@
+description: "clusterer.classify smoke eval (offline, no network or API key needed)"
+
+# PROMPTFOO_PYTHON must be a single executable path (promptfoo uses execFile()).
+# The wrapper evals/promptfoo-python.sh runs `uv run --all-packages ... python` so
+# aggregator_clusterer is importable. The Makefile sets it automatically; to run
+# promptfoo directly, from the repo root:
+#
+#   export PROMPTFOO_PYTHON="./evals/promptfoo-python.sh"
+env:
+  PROMPTFOO_PYTHON: "./evals/promptfoo-python.sh"
+
+providers:
+  - id: "file://../shared/stub_provider.py"
+    label: stub
+
+prompts:
+  - id: "file://prompts.py:classify_v1"
+    label: v1
+  - id: "file://prompts.py:classify_v2"
+    label: v2
+  - id: "file://prompts.py:classify_v3"
+    label: v3
+
+# Test cases are rendered from the synthetic fixtures (no DB, no network):
+#   python render_tests.py --dataset fixtures/smoke-dataset.jsonl \
+#       --labels fixtures/smoke-labels.csv --include-silver \
+#       --out ../results/classify-smoke-test-cases.yaml
+# (the Makefile target eval-classify-smoke does this before running promptfoo).
+tests: "../results/classify-smoke-test-cases.yaml"
+
+defaultTest:
+  assert:
+    - type: python
+      value: "file://assert_classify.py:get_assert"
