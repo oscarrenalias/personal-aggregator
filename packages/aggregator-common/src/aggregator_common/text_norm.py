@@ -20,3 +20,14 @@ def normalize_entity(s: str) -> str:
     if s.startswith("the "):
         s = s[4:]
     return s
+
+
+_PUNCT_RE = re.compile(r"[^\w\s]", re.UNICODE)
+
+
+def normalize_title_tokens(title: str) -> frozenset[str]:
+    """Tokenise a title: NFKD, lowercase, punctuation to spaces, split."""
+    normalized = unicodedata.normalize("NFKD", title)
+    lowered = normalized.lower()
+    stripped = _PUNCT_RE.sub(" ", lowered)
+    return frozenset(t for t in stripped.split() if t)

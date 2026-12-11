@@ -41,6 +41,13 @@ class ClustererSettings(BaseSettings):
     clusterer_batch_size: int = Field(20, description="Maximum articles processed per clustering cycle")
     clusterer_title_jaccard_threshold: float = Field(0.7, description="Minimum token Jaccard similarity to treat two titles as near-duplicates")
 
+    # Decision telemetry: logging only, never affects which candidates are presented
+    clusterer_decision_log_pool_size: int = Field(
+        20,
+        ge=1,
+        description="Number of scored candidates logged in grouping decision telemetry (log-only; does not affect candidate selection)",
+    )
+
     # Diversity saturation (used in scoring)
     clusterer_diversity_saturation_n: int = Field(4, description="Source count at which diversity score saturates (diminishing returns beyond this)")
 

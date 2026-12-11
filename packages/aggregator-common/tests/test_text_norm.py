@@ -116,3 +116,11 @@ class TestRoundtrip:
 
     def test_microsoft_corp_all_caps(self):
         assert normalize_entity("MICROSOFT CORP") == "microsoft corp"
+
+
+def test_normalize_title_tokens():
+    from aggregator_common.text_norm import normalize_title_tokens
+
+    assert normalize_title_tokens("---") == frozenset()
+    assert normalize_title_tokens("Hello, World!") == frozenset({"hello", "world"})
+    assert normalize_title_tokens("Ｆoo foo") == frozenset({"foo"})
