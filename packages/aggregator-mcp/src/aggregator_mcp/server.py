@@ -15,11 +15,13 @@ import aggregator_common.queries as queries
 from aggregator_common.db import get_session
 from aggregator_common.errors import ConflictError, NotFoundError
 from aggregator_mcp.config import McpSettings
+from aggregator_mcp.grouping_metrics import DEFAULT_NEAR_MISS_SCORE
 from aggregator_mcp.daily_metrics import (
     DEFAULT_TIMEZONE,
     build_daily_metrics,
     report_dates,
     validate_filters,
+    validate_near_miss_score,
 )
 
 # Evaluated at import time, which is after load_env() per __main__.py import ordering.
@@ -715,6 +717,9 @@ def daily_metrics(
     alternate_floors: Annotated[
         list[float] | None, Field(description="Similarity floors (0–1) for filtering observed checks")
     ] = None,
+    near_miss_score: Annotated[
+        float, Field(description="Minimum presented composite score (0–1) for a new-thread near miss", ge=0, le=1)
+    ] = DEFAULT_NEAR_MISS_SCORE,
 ) -> dict:
     """Report one completed local day, its preceding seven days, and current pipeline health.
 
@@ -724,10 +729,11 @@ def daily_metrics(
     """
     zone, dates, boundaries = report_dates(timezone, report_date, datetime.now(UTC))
     source, floors = validate_filters(importance_cutoff, importance_cutoff_source, alternate_floors)
+    near_miss_score = validate_near_miss_score(near_miss_score)
     with get_session() as session:
         # A concurrent janitor purge must affect both coverage and outcomes together.
         session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
-        report = build_daily_metrics(session, zone, dates, boundaries, importance_cutoff, source, floors)
+        report = build_daily_metrics(session, zone, dates, boundaries, importance_cutoff, source, floors, near_miss_score)
     with get_session() as session:
         session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
         sampled_at = datetime.now(UTC)

@@ -260,7 +260,7 @@ def test_classification_error_does_not_break_coverage(db_session, db_session_fac
                         lambda *a, **k: [SimpleNamespace(id=article_id)])
     monkeypatch.setattr(worker, "is_section_title_blocked", lambda *a: False)
     monkeypatch.setattr(worker, "check_duplicate", lambda *a: None)
-    monkeypatch.setattr(worker, "get_candidates", lambda *a: [])
+    monkeypatch.setattr(worker, "get_candidate_pool", lambda *a: ([], []))
     monkeypatch.setattr(worker, "classify_article", lambda *a: _error_result())
 
     assert _run_cycles(coverage_clock, db_session, db_session_factory, [0, 60]) == [(0, 0), (0, 60)]

@@ -1,30 +1,23 @@
 from __future__ import annotations
 
-import re
-import unicodedata
 from dataclasses import dataclass
 from typing import Optional
 
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
+from aggregator_common.text_norm import normalize_title_tokens
 from aggregator_common.models import Article, ClassificationLabel, ThreadMembership
 from aggregator_clusterer.config import ClustererSettings
 
-_PUNCT_RE = re.compile(r"[^\w\s]", re.UNICODE)
+# Backwards-compatible alias (tests import this name).
+_normalize_title = normalize_title_tokens
 
 
 @dataclass
 class DedupResult:
     thread_id: int
     classification_label: ClassificationLabel
-
-
-def _normalize_title(title: str) -> frozenset[str]:
-    normalized = unicodedata.normalize("NFKD", title)
-    lowered = normalized.lower()
-    stripped = _PUNCT_RE.sub(" ", lowered)
-    return frozenset(t for t in stripped.split() if t)
 
 
 def _jaccard(a: frozenset[str], b: frozenset[str]) -> float:
@@ -67,7 +60,7 @@ def check_duplicate(
     # 2. Title near-duplicate via token Jaccard
     article_title = article.clean_title or article.feed_title
     if article_title:
-        article_tokens = _normalize_title(article_title)
+        article_tokens = normalize_title_tokens(article_title)
         if article_tokens:
             # Load all articles currently assigned to any thread and compare titles
             member_rows = session.execute(
@@ -79,7 +72,7 @@ def check_duplicate(
                 candidate_title = clean_title or feed_title
                 if not candidate_title:
                     continue
-                candidate_tokens = _normalize_title(candidate_title)
+                candidate_tokens = normalize_title_tokens(candidate_title)
                 if not candidate_tokens:
                     continue
                 if _jaccard(article_tokens, candidate_tokens) >= settings.clusterer_title_jaccard_threshold:

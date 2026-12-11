@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from aggregator_common.models import Article, Thread, ThreadMembership
 from aggregator_common.text_norm import normalize_entity
 from aggregator_clusterer.config import ClustererSettings
-from aggregator_clusterer.dedup import _normalize_title
+from aggregator_common.text_norm import normalize_title_tokens
 
 _ENTITY_W = 0.30
 _TOPIC_W = 0.20
@@ -65,6 +65,20 @@ def get_candidates(
     article: Article,
     settings: ClustererSettings,
 ) -> list[CandidateMatch]:
+    return get_candidate_pool(session, article, settings)[1]
+
+
+def get_candidate_pool(
+    session: Session,
+    article: Article,
+    settings: ClustererSettings,
+) -> tuple[list[CandidateMatch], list[CandidateMatch]]:
+    """Return ``(pool, selected)`` from a single retrieval.
+
+    ``pool`` is every scored candidate sorted by composite_score descending
+    (before guaranteed-title reordering and the max-candidates cap);
+    ``selected`` is the capped list handed to the classifier.
+    """
     now = datetime.now(tz=timezone.utc)
 
     # Choose time window based on article age
@@ -87,7 +101,7 @@ def get_candidates(
     )
 
     if not threads:
-        return []
+        return [], []
 
     thread_ids = [t.id for t in threads]
 
@@ -122,7 +136,7 @@ def get_candidates(
     article_entities = _entity_set(article.entities)
     article_topics = _to_set(article.topics)
     article_url = _raw_url(article)
-    article_title_tokens = _normalize_title(article.clean_title or article.feed_title or "")
+    article_title_tokens = normalize_title_tokens(article.clean_title or article.feed_title or "")
 
     candidates: list[CandidateMatch] = []
 
@@ -151,7 +165,7 @@ def get_candidates(
             url_match = article_url in member_urls
 
         # Title Jaccard against the thread's representative title
-        thread_title_tokens = _normalize_title(thread.representative_title or "")
+        thread_title_tokens = normalize_title_tokens(thread.representative_title or "")
         title_jaccard = _jaccard(article_title_tokens, thread_title_tokens)
 
         # Normalise time proximity: 1.0 at t=0, 0.0 at the window boundary
@@ -191,4 +205,4 @@ def get_candidates(
     guaranteed = [c for c in candidates if c.signals["title_jaccard"] >= threshold]
     others = [c for c in candidates if c.signals["title_jaccard"] < threshold]
     remaining = max(0, cap - len(guaranteed))
-    return guaranteed + others[:remaining]
+    return list(candidates), guaranteed + others[:remaining]

@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from aggregator_common.models import (
     Article,
+    ArticleClusterDecision,
     Brief,
     ClustererObservationCoverage,
     LlmCall,
@@ -174,3 +175,15 @@ def purge_expired_merge_observations(session: Session, retention_days: int) -> t
         .values(started_at=cutoff)
     ).rowcount
     return decisions_deleted, coverage_deleted, coverage_trimmed
+
+
+def purge_expired_cluster_decisions(session: Session, retention_days: int) -> int:
+    """Delete article_cluster_decisions rows older than the retention window.
+
+    Returns the number of rows deleted.
+    """
+    cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
+
+    return session.execute(
+        delete(ArticleClusterDecision).where(ArticleClusterDecision.decided_at < cutoff)
+    ).rowcount

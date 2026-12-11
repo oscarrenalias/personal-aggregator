@@ -363,6 +363,56 @@ class ThreadMergeDecision(Base):
     model: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
 
+class ArticleClusterDecision(Base):
+    """One clusterer grouping decision for an article, with its candidate pool.
+
+    No foreign keys: historical IDs survive thread merges, deletion and article purges.
+    """
+
+    __tablename__ = "article_cluster_decisions"
+    __table_args__ = (
+        Index("ix_article_cluster_decisions_decided_at", "decided_at"),
+        Index("ix_article_cluster_decisions_article_id", "article_id"),
+        Index("ix_article_cluster_decisions_result_thread_id", "result_thread_id"),
+        CheckConstraint(
+            "path IN ('blocked', 'dedup', 'llm', 'llm_error')",
+            name="ck_article_cluster_decisions_path",
+        ),
+        CheckConstraint(
+            "path NOT IN ('blocked', 'dedup') OR (candidates IS NULL AND classifier_input IS NULL "
+            "AND pool_size IS NULL AND presented_count IS NULL)",
+            name="ck_article_cluster_decisions_no_candidates",
+        ),
+        CheckConstraint(
+            "path NOT IN ('blocked', 'llm_error') OR (label IS NULL AND result_thread_id IS NULL)",
+            name="ck_article_cluster_decisions_no_outcome",
+        ),
+        CheckConstraint(
+            "error IS NULL OR path = 'llm_error'",
+            name="ck_article_cluster_decisions_error_path",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    decided_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    article_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    source_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    path: Mapped[str] = mapped_column(Text, nullable=False)
+    label: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    llm_thread_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    result_thread_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    created_thread: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    chosen_rank: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    confidence: Mapped[Optional[float]] = mapped_column(DOUBLE_PRECISION, nullable=True)
+    pool_size: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    presented_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    candidates: Mapped[Optional[list]] = mapped_column(JSONB, nullable=True)
+    classifier_input: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    prompt_variant: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    model: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+
 class ClustererObservationCoverage(Base):
     """Writer-observed UTC interval [started_at, ended_at), independent of decisions.
 

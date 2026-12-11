@@ -29,7 +29,7 @@ from aggregator_common.management import merge_threads
 from aggregator_common.models import Article, Thread, ThreadMembership, ThreadMergeDecision, ThreadMergeVerdict
 from aggregator_common.text_norm import normalize_entity
 from aggregator_clusterer.config import ClustererSettings
-from aggregator_clusterer.dedup import _normalize_title
+from aggregator_common.text_norm import normalize_title_tokens
 from aggregator_clusterer.scoring import compute_surfaced
 
 logger = logging.getLogger(__name__)
@@ -374,7 +374,7 @@ def run_merge_pass(
     # Pre-compute title tokens once per thread outside the inner loop.
     title_tokens: dict[int, frozenset] = {}
     for t in active_threads:
-        tok = _normalize_title(t.representative_title or "")
+        tok = normalize_title_tokens(t.representative_title or "")
         if tok:
             title_tokens[t.id] = tok
 

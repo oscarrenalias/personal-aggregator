@@ -304,9 +304,20 @@ class ClassificationResult:
     reason: str = ""
     thread_title: Optional[str] = None
     is_error: bool = False
+    # Diagnostics (control arm only; populated by classify_article, not consumed by upsert)
+    user_message: Optional[str] = None
+    presented_ids: list[int] = field(default_factory=list)
+    raw_thread_id: Optional[int] = None
+    model: Optional[str] = None
+    prompt_variant: Optional[str] = None
+    error_status: Optional[str] = None
+    error: Optional[str] = None
 
 
-def _error_result() -> "ClassificationResult":
+def _error_result(
+    outcome: Optional[CallOutcome] = None,
+    **diagnostics,
+) -> "ClassificationResult":
     return ClassificationResult(
         label=ClassificationLabel.new_thread,
         thread_id=None,
@@ -314,6 +325,9 @@ def _error_result() -> "ClassificationResult":
         new_facts=[],
         reason="classification_error",
         is_error=True,
+        error_status=outcome.status if outcome is not None else None,
+        error=outcome.error if outcome is not None else None,
+        **diagnostics,
     )
 
 
@@ -517,15 +531,22 @@ def classify_article(
         variant_messages=variant_messages,
     )
 
+    diagnostics = {
+        "user_message": user_message,
+        "presented_ids": [c.thread_id for c in top_candidates],
+        "model": settings.clusterer_classify_llm_model,
+        "prompt_variant": control_variant,
+    }
+
     if control_outcome.status == "timeout":
         logger.error("LLM timeout during article classification (article_id=%s): %s", article.id, control_outcome.error)
-        return _error_result()
+        return _error_result(control_outcome, **diagnostics)
     if control_outcome.status == "api_error":
         logger.error("LLM call failed during article classification (article_id=%s): %s", article.id, control_outcome.error)
-        return _error_result()
+        return _error_result(control_outcome, **diagnostics)
     if control_outcome.status == "parse_error":
         logger.error("LLM response parse error for article_id=%s: %s", article.id, control_outcome.error)
-        return _error_result()
+        return _error_result(control_outcome, **diagnostics)
 
     # Warn when the LLM hallucinated a thread_id that was coerced to None inside _attempt
     output = control_outcome.output or {}
@@ -546,4 +567,9 @@ def classify_article(
         )
 
     result: ClassificationResult = control_outcome.value
+    result.user_message = diagnostics["user_message"]
+    result.presented_ids = diagnostics["presented_ids"]
+    result.raw_thread_id = raw_tid
+    result.model = diagnostics["model"]
+    result.prompt_variant = diagnostics["prompt_variant"]
     return result
