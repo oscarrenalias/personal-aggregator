@@ -1028,3 +1028,11 @@ class TestParseClassificationContent:
         assert parsed.error == error
         assert parsed.parsed == output
         assert (parsed.result is not None) == (status == "ok")
+
+
+@pytest.mark.parametrize(
+    "variant,expected",
+    [("v1", _SYSTEM_PROMPT), ("v2", _SYSTEM_PROMPT_V2), ("v3", _SYSTEM_PROMPT_V3)],
+)
+def test_build_classify_system_prompt_matches_alias(variant, expected):
+    assert build_classify_system_prompt(variant) == _build_system_prompt(variant) == expected
