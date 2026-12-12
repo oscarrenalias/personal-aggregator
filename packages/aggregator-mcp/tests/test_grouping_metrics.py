@@ -363,3 +363,65 @@ def test_per_source_breakdown(session, src):
     assert rows[None]["decisions"] == 1 and rows[None]["source_id"] is None
     ordered = [r["decisions"] for r in read_per_source(session, W0, W1)]
     assert ordered == sorted(ordered, reverse=True)
+
+
+# ---------------------------------------------------------------- extended window (spec-1071605c AC6)
+
+
+def ecand(thread_id, delta, presented=True, rank=1):
+    return {"thread_id": thread_id, "rank": rank, "composite_score": 0.3, "presented": presented,
+            "signals": {"time_delta_hours": delta}}
+
+
+def ext(session):
+    return read_grouping_metrics(session, W0, W1)["extended_window"]
+
+
+def test_extended_window_zero_attaches_null_rate(session):
+    assert ext(session) == {"decisions_with_older_presented": 0, "attaches_to_older": 0,
+                            "attach_to_older_rate": None}
+    decision(session, created_thread=True, candidates=[ecand(1, 72)])  # only a created thread
+    e = ext(session)
+    assert e["decisions_with_older_presented"] == 1
+    assert e["attach_to_older_rate"] is None
+
+
+def test_extended_window_48h_exact_not_older_49h_is(session):
+    decision(session, result_thread_id=1, candidates=[ecand(1, 48)])
+    assert ext(session)["decisions_with_older_presented"] == 0
+    assert ext(session)["attaches_to_older"] == 0
+    decision(session, result_thread_id=2, candidates=[ecand(2, 49)])
+    e = ext(session)
+    assert e["decisions_with_older_presented"] == 1
+    assert e["attaches_to_older"] == 1
+    assert e["attach_to_older_rate"] == pytest.approx(1 / 2)
+
+
+def test_extended_window_chosen_vs_unchosen_older_candidate(session):
+    # Attach to a recent thread while an older one was merely in the candidates.
+    decision(session, result_thread_id=1, candidates=[ecand(1, 5), ecand(2, 72, rank=2)])
+    # Attach to the older thread.
+    decision(session, result_thread_id=3, candidates=[ecand(4, 5), ecand(3, 100, rank=2)])
+    e = ext(session)
+    assert e["decisions_with_older_presented"] == 2
+    assert e["attaches_to_older"] == 1
+    assert e["attach_to_older_rate"] == pytest.approx(1 / 2)
+
+
+def test_extended_window_excludes_created_threads_and_non_llm_paths(session):
+    decision(session, created_thread=True, result_thread_id=1, candidates=[ecand(1, 72)])
+    # dedup/blocked rows cannot carry candidates (DB check); llm_error rows can.
+    decision(session, path="dedup", result_thread_id=2)
+    decision(session, path="llm_error", candidates=[ecand(3, 72)], error="x")
+    decision(session, path="blocked")
+    decision(session, result_thread_id=5, candidates=[ecand(5, 10)])
+    e = ext(session)
+    assert e["decisions_with_older_presented"] == 1  # only the created-thread llm row
+    assert e["attaches_to_older"] == 0
+    assert e["attach_to_older_rate"] == 0.0
+
+
+def test_extended_window_null_candidates_ignored(session):
+    decision(session, result_thread_id=1)  # candidates omitted (SQL NULL)
+    e = ext(session)
+    assert e["decisions_with_older_presented"] == 0 and e["attach_to_older_rate"] == 0.0

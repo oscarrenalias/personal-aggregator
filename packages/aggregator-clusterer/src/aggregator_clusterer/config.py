@@ -25,7 +25,23 @@ def _validate_reasoning_effort(v: object, setting_name: str) -> Optional[str]:
 
 class ClustererSettings(BaseSettings):
     clusterer_poll_interval_seconds: int = Field(60, description="Seconds between scheduler poll cycles")
-    clusterer_candidate_window_hours_fast: int = Field(48, description="Hours of history for fast-path candidate selection")
+    clusterer_candidate_window_hours_fast: int = Field(
+        48,
+        description=(
+            "Recent/older boundary on the fast path: threads active within this many hours are "
+            "candidates unconditionally; older ones (up to the extended window) need the score gate"
+        ),
+    )
+    clusterer_candidate_window_hours_extended: int = Field(
+        120,
+        description="Outer fast-path candidate window in hours; must be >= CLUSTERER_CANDIDATE_WINDOW_HOURS_FAST",
+    )
+    clusterer_extended_candidate_min_score: float = Field(
+        0.15,
+        ge=0.0,
+        le=1.0,
+        description="Minimum score gate for candidate threads older than the fast window but within the extended window",
+    )
     clusterer_candidate_window_days_slow: int = Field(7, description="Days of history for slow-path candidate selection")
     clusterer_max_candidate_threads: int = Field(10, description="Maximum candidate threads per clustering run")
     clusterer_entity_overlap_threshold: float = Field(0.2, description="Minimum entity overlap ratio to consider articles related")
@@ -163,6 +179,12 @@ class ClustererSettings(BaseSettings):
 
     @model_validator(mode="after")
     def _resolve_per_op_fallbacks(self) -> "ClustererSettings":
+        if self.clusterer_candidate_window_hours_extended < self.clusterer_candidate_window_hours_fast:
+            raise ValueError(
+                "CLUSTERER_CANDIDATE_WINDOW_HOURS_EXTENDED "
+                f"({self.clusterer_candidate_window_hours_extended}) must be >= "
+                f"CLUSTERER_CANDIDATE_WINDOW_HOURS_FAST ({self.clusterer_candidate_window_hours_fast})"
+            )
         if self.clusterer_classify_llm_model is None:
             object.__setattr__(self, "clusterer_classify_llm_model", self.clusterer_llm_model)
         if self.clusterer_classify_llm_max_output_tokens is None:

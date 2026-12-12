@@ -64,7 +64,8 @@ numbers.
 >
 > Return a short aggregate digest as your final reply for OpenClaw to deliver.
 > Lead with grouping, from `grouping_metrics`: the report date and timezone,
-> the overall attach rate (day versus baseline), the `miss_attribution`
+> the overall attach rate (day versus baseline), the `extended_window`
+> block (watch `attach_to_older_rate` against baseline), the `miss_attribution`
 > counts by class for LLM and title merges, new-thread near misses, and the
 > suspected unrepaired split count. State its `availability` and treat
 > anything other than `complete` as observed only. Then include retained
@@ -95,6 +96,13 @@ logged (`unlogged_assignments`), and `unavailable` means none were. Then read
 `near_misses` (new threads created although a presented candidate scored at
 least `near_miss_score`, default 0.35), `per_source`, and
 `suspected_unrepaired_splits`.
+
+`extended_window` reports the extended candidate window (see
+`CLUSTERER_CANDIDATE_WINDOW_HOURS_EXTENDED`): `decisions_with_older_presented`
+counts decisions where a thread older than the fast window reached the
+classifier, and `attach_to_older_rate` is the share of attaches that went to
+such an older thread. A rate that jumps with no matching drop in
+`retrieval_miss` merges suggests the gate is too loose.
 
 `miss_attribution` explains each committed merge, meaning a story the
 clusterer first split into two threads. It is keyed by merge method (`llm`,
