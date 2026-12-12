@@ -87,7 +87,10 @@ class TestGetCandidates:
 
     def test_fast_window_excludes_old_threads(self, db_session):
         src = make_source(db_session, url="https://cand-win.test/feed.xml")
-        settings = ClustererSettings(clusterer_candidate_window_hours_fast=48)
+        settings = ClustererSettings(
+            clusterer_candidate_window_hours_fast=48,
+            clusterer_candidate_window_hours_extended=48,
+        )
         # Thread last updated 73 hours ago — outside 48h fast window
         old_time = datetime.now(tz=timezone.utc) - timedelta(hours=73)
         old_thread = make_thread(db_session, title="Old thread", last_updated=old_time)
@@ -350,6 +353,8 @@ class TestEntitySetNormalization:
 
 class TestCompositeFromSignals:
     def test_reproduces_pool_composite_score(self, db_session):
+        # Pin the extended window to the fast window (48h) so window_hours below mirrors it.
+        settings = ClustererSettings(clusterer_candidate_window_hours_extended=48)
         src = make_source(db_session, url="https://cand-comp.test/feed.xml")
         article = make_article(
             db_session, source_id=src.id, dedup_key="k1",
@@ -358,17 +363,17 @@ class TestCompositeFromSignals:
         )
         for i in range(3):
             make_thread(db_session, title=f"Nvidia chips thread number {i}")
-        pool, _ = get_candidate_pool(db_session, article, _SETTINGS)
+        pool, _ = get_candidate_pool(db_session, article, settings)
         assert pool
         # Mirror get_candidate_pool's window choice: fast window only for a recent article.
         article_ts = article.feed_published_at or article.retrieved_at
         fast_cutoff = datetime.now(tz=timezone.utc) - timedelta(
-            hours=_SETTINGS.clusterer_candidate_window_hours_fast
+            hours=settings.clusterer_candidate_window_hours_fast
         )
         if article_ts is None or article_ts >= fast_cutoff:
-            window_hours = float(_SETTINGS.clusterer_candidate_window_hours_fast)
+            window_hours = float(settings.clusterer_candidate_window_hours_fast)
         else:
-            window_hours = float(_SETTINGS.clusterer_candidate_window_days_slow * 24)
+            window_hours = float(settings.clusterer_candidate_window_days_slow * 24)
         for c in pool:
             tp = max(0.0, 1.0 - c.signals["time_delta_hours"] / window_hours)
             assert composite_from_signals(c.signals, tp) == c.composite_score
