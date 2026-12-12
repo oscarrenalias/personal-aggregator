@@ -16,6 +16,8 @@ LOW_CONFIDENCE = 0.6
 DEFAULT_NEAR_MISS_SCORE = 0.35
 ATTRIBUTION_CLASSES = ("classifier_split", "cap_cut", "retrieval_miss", "dedup_or_blocked", "unattributed")
 MERGE_METHODS = ("llm", "title")
+# Candidates older than this count as "older threads"; matches the clusterer CLUSTERER_CANDIDATE_WINDOW_HOURS_FAST default.
+OLDER_THREAD_HOURS = 48
 SPLIT_WINDOW = timedelta(hours=48)
 SPLIT_MIN_SHARED_ENTITIES = 2
 SPLIT_TITLE_JACCARD = 0.5
@@ -319,6 +321,24 @@ def read_grouping_metrics(
         {**params, "near_miss_score": near_miss_score},
     ).scalar_one()
 
+    extended = session.execute(
+        text("""
+            SELECT count(*) FILTER (WHERE EXISTS (
+                       SELECT 1 FROM jsonb_array_elements(COALESCE(d.candidates, '[]'::jsonb)) AS c
+                       WHERE (c->'signals'->>'time_delta_hours')::double precision > :older_hours
+                   )) AS with_older,
+                   count(*) FILTER (WHERE NOT d.created_thread AND EXISTS (
+                       SELECT 1 FROM jsonb_array_elements(COALESCE(d.candidates, '[]'::jsonb)) AS c
+                       WHERE (c->>'thread_id')::bigint = d.result_thread_id
+                         AND (c->'signals'->>'time_delta_hours')::double precision > :older_hours
+                   )) AS attaches_older,
+                   count(*) FILTER (WHERE NOT d.created_thread) AS attaches
+            FROM article_cluster_decisions d
+            WHERE d.decided_at >= :start AND d.decided_at < :end AND d.path = 'llm'
+        """),
+        {**params, "older_hours": OLDER_THREAD_HOURS},
+    ).one()
+
     llm_attempts = rows_by_path["llm"] + rows_by_path["llm_error"]
     return {
         "assigned": assigned,
@@ -349,6 +369,11 @@ def read_grouping_metrics(
             "low_confidence_new_thread": confidence.low_new,
         },
         "near_misses": {"near_miss_score": near_miss_score, "count": near_misses},
+        "extended_window": {
+            "decisions_with_older_presented": extended.with_older,
+            "attaches_to_older": extended.attaches_older,
+            "attach_to_older_rate": _rate(extended.attaches_older, extended.attaches),
+        },
         "miss_attribution": read_miss_attribution(session, start, end),
         "per_source": read_per_source(session, start, end),
         "suspected_unrepaired_splits": read_suspected_unrepaired_splits(session, start, end, include_examples),
