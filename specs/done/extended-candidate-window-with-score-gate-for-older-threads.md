@@ -5,7 +5,7 @@ description: Fast-path candidate window extended to 120h; threads idle >48h admi
 dependencies: null
 priority: high
 complexity: null
-status: planned
+status: done
 tags:
 - clusterer
 - metrics
