@@ -144,8 +144,10 @@ def get_candidate_pool(
 ) -> tuple[list[CandidateMatch], list[CandidateMatch]]:
     """Return ``(pool, selected)`` from a single retrieval.
 
-    ``pool`` is every scored candidate sorted by composite_score descending
-    (before guaranteed-title reordering and the max-candidates cap);
+    ``pool`` is the gated list of scored candidates sorted by composite_score
+    descending (before guaranteed-title reordering and the max-candidates cap);
+    on the fast path with an extended window, threads idle longer than the fast
+    window are dropped unless they pass ``gate_extended_candidates``;
     ``selected`` is the capped list handed to the classifier.
     """
     now = datetime.now(tz=timezone.utc)
@@ -155,10 +157,17 @@ def get_candidate_pool(
     if article_ts is not None and article_ts.tzinfo is None:
         article_ts = article_ts.replace(tzinfo=timezone.utc)
 
-    fast_cutoff = now - timedelta(hours=settings.clusterer_candidate_window_hours_fast)
+    fast_hours = settings.clusterer_candidate_window_hours_fast
+    extended_hours = settings.clusterer_candidate_window_hours_extended
+    use_extended = extended_hours > fast_hours
+    fast_cutoff = now - timedelta(hours=fast_hours)
     if article_ts is None or article_ts >= fast_cutoff:
-        thread_cutoff = fast_cutoff
-        window_hours = float(settings.clusterer_candidate_window_hours_fast)
+        if use_extended:
+            thread_cutoff = now - timedelta(hours=extended_hours)
+            window_hours = float(extended_hours)
+        else:
+            thread_cutoff = fast_cutoff
+            window_hours = float(fast_hours)
     else:
         thread_cutoff = now - timedelta(days=settings.clusterer_candidate_window_days_slow)
         window_hours = float(settings.clusterer_candidate_window_days_slow * 24)
@@ -259,6 +268,17 @@ def get_candidate_pool(
         )
 
     candidates.sort(key=lambda c: c.composite_score, reverse=True)
+
+    # Fast path with an extended window: threads idle longer than the fast window
+    # must pass the score gate (spec-1071605c). Slow path and extended == fast
+    # are unchanged.
+    if use_extended and (article_ts is None or article_ts >= fast_cutoff):
+        candidates = gate_extended_candidates(
+            candidates,
+            float(fast_hours),
+            settings.clusterer_extended_candidate_min_score,
+            settings.clusterer_title_jaccard_threshold,
+        )
 
     # Guaranteed inclusion: threads whose representative_title is a near-duplicate
     # of the article title must reach the classifier even if they score low on
