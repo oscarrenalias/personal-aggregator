@@ -115,6 +115,28 @@ def select_candidates(
     return guaranteed + others[:remaining]
 
 
+def gate_extended_candidates(
+    pool: list[CandidateMatch],
+    fast_hours: float,
+    min_score: float,
+    title_threshold: float,
+) -> list[CandidateMatch]:
+    """Score-gate a candidate pool drawn from the extended time window (spec-1071605c).
+
+    A candidate is kept when any of these holds (all boundaries inclusive):
+    ``time_delta_hours <= fast_hours``, ``composite_score >= min_score`` or
+    ``title_jaccard >= title_threshold``. Everything else is dropped. Pure:
+    input order is preserved and no DB/settings access happens.
+    """
+    return [
+        c
+        for c in pool
+        if c.signals["time_delta_hours"] <= fast_hours
+        or c.composite_score >= min_score
+        or c.signals["title_jaccard"] >= title_threshold
+    ]
+
+
 def get_candidate_pool(
     session: Session,
     article: Article,
