@@ -77,7 +77,9 @@ At process startup, every service calls `aggregator_common.load_env()` (python-d
 | Variable | Default | Description |
 |---|---|---|
 | `CLUSTERER_POLL_INTERVAL_SECONDS` | `60` | Seconds between clusterer poll cycles |
-| `CLUSTERER_CANDIDATE_WINDOW_HOURS_FAST` | `48` | Hours of history for fast-path candidate selection |
+| `CLUSTERER_CANDIDATE_WINDOW_HOURS_FAST` | `48` | Recent/older boundary for fast-path candidate selection: threads active within this many hours are candidates unconditionally; older ones (up to the extended window) must pass the score gate |
+| `CLUSTERER_CANDIDATE_WINDOW_HOURS_EXTENDED` | `120` | Outer fast-path candidate window in hours; must be `>= CLUSTERER_CANDIDATE_WINDOW_HOURS_FAST`. Time proximity is normalised by this window. **Rollback:** set to `48` (equal to FAST) to disable the extended window and restore the previous behaviour |
+| `CLUSTERER_EXTENDED_CANDIDATE_MIN_SCORE` | `0.15` | Range `[0,1]`. Minimum composite score for a thread older than the FAST window to remain a candidate (a title Jaccard at or above `CLUSTERER_TITLE_JACCARD_THRESHOLD` also passes the gate) |
 | `CLUSTERER_CANDIDATE_WINDOW_DAYS_SLOW` | `7` | Days of history for slow-path candidate selection |
 | `CLUSTERER_MAX_CANDIDATE_THREADS` | `10` | Maximum candidate threads evaluated per article per run |
 | `CLUSTERER_ENTITY_OVERLAP_THRESHOLD` | `0.2` | Minimum entity overlap ratio to consider articles related |
